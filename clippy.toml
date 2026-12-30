@@ -1,0 +1,10 @@
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "use message passing; see the concurrency rules" },
+    { path = "std::sync::RwLock", reason = "use message passing; see the concurrency rules" },
+    { path = "std::cell::RefCell", reason = "use &mut or message passing" },
+    { path = "std::rc::Rc", reason = "use owned values or Arc for immutable sharing" },
+]
