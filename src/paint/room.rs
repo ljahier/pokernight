@@ -44,11 +44,22 @@ const RAIL_HEIGHT: f32 = 600.0;
 
 // The room behind the stage: darkened herringbone parquet, the lamp's glow
 // and the vignette. The screen stretches it to cover the window.
+// Painted at one pixel per stage unit, half the other sprites' density: it is
+// only a dim background, and at full density it would be the largest image.
 pub fn floor(textures: &Textures) -> Result<Sprite, Error> {
     let (width, height) = (1440.0, 960.0);
-    let mut pixmap = canvas(1440, 960)?;
+    let mut pixmap = tiny_skia::Pixmap::new(1440, 960).ok_or(Error::Canvas {
+        width: 1440,
+        height: 960,
+    })?;
+    let floor = |pixmap: &tiny_skia::Pixmap| Sprite {
+        handle: super::raster::handle(pixmap),
+        width,
+        height,
+        margin: 0.0,
+    };
     let Some(rect) = tiny_skia::Rect::from_xywh(0.0, 0.0, width, height) else {
-        return Ok(sprite(&pixmap, 0.0));
+        return Ok(floor(&pixmap));
     };
     let glow = radial(
         (width * 0.5, height * 0.42),
@@ -74,9 +85,9 @@ pub fn floor(textures: &Textures) -> Result<Sprite, Error> {
         paint(glow),
     ];
     for layer in &layers {
-        pixmap.fill_rect(rect, layer, super::at(0.0), None);
+        pixmap.fill_rect(rect, layer, tiny_skia::Transform::identity(), None);
     }
-    Ok(sprite(&pixmap, 0.0))
+    Ok(floor(&pixmap))
 }
 
 // The table over the top 760 px of the stage. `watermark` prints HOLD'EM and

@@ -2,6 +2,15 @@
 // colour filters, texture decoding and the hand-over to iced.
 
 use iced::widget::image::Handle;
+use image::codecs::png::{
+    CompressionType,
+    FilterType,
+    PngEncoder,
+};
+use image::{
+    ExtendedColorType,
+    ImageEncoder,
+};
 use tiny_skia::{
     Color,
     ColorU8,
@@ -9,7 +18,9 @@ use tiny_skia::{
     PremultipliedColorU8,
 };
 
-// Turns a premultiplied pixmap into the straight RGBA image iced expects.
+// Turns a premultiplied pixmap into the image iced shows. The image is kept
+// as a PNG: iced decodes it once to upload it to the GPU and drops the
+// decoded pixels, so only the compressed copy stays in memory.
 pub fn handle(pixmap: &Pixmap) -> Handle {
     let rgba: Vec<u8> = pixmap
         .pixels()
@@ -19,7 +30,17 @@ pub fn handle(pixmap: &Pixmap) -> Handle {
             [color.red(), color.green(), color.blue(), color.alpha()]
         })
         .collect();
-    Handle::from_rgba(pixmap.width(), pixmap.height(), rgba)
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let mut png = Vec::new();
+    let encoder =
+        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive);
+    match encoder.write_image(&rgba, width, height, ExtendedColorType::Rgba8) {
+        Ok(()) => Handle::from_bytes(png),
+        Err(error) => {
+            tracing::warn!(message = "An image could not be compressed.", %error);
+            Handle::from_rgba(width, height, rgba)
+        }
+    }
 }
 
 pub fn decode_jpeg(bytes: &[u8]) -> Option<Pixmap> {
@@ -61,32 +82,51 @@ fn premultiplied([red, green, blue, alpha]: [f32; 4]) -> PremultipliedColorU8 {
 }
 
 // Three box blurs of `radius` pixels, close to a gaussian of that standard
-// deviation. Pixels beyond the edges count as transparent.
+// deviation. Pixels beyond the edges count as transparent. The image is
+// blurred in one buffer, line by line through two reused line buffers, so a
+// large sprite does not scatter thousands of allocations.
 pub fn blur(
     pixmap: &mut Pixmap,
     radius: u16,
 ) {
     let radius = usize::from(radius);
-    if radius == 0 {
-        return;
-    }
-    let Ok(width) = usize::try_from(pixmap.width()) else {
+    let (Ok(width), Ok(height)) = (
+        usize::try_from(pixmap.width()),
+        usize::try_from(pixmap.height()),
+    ) else {
         return;
     };
-    let rows: Vec<Vec<[f32; 4]>> = pixmap
+    if radius == 0 || width == 0 {
+        return;
+    }
+    let mut values: Vec<[f32; 4]> = pixmap
         .pixels()
-        .chunks_exact(width)
-        .map(|row| row.iter().map(|pixel| channels(*pixel)).collect())
+        .iter()
+        .map(|pixel| channels(*pixel))
         .collect();
-    let rows = (0..3).fold(rows, |rows, _| {
-        let rows: Vec<_> = rows.iter().map(|row| blur_line(row, radius)).collect();
-        let columns: Vec<_> = transpose(&rows)
-            .iter()
-            .map(|column| blur_line(column, radius))
-            .collect();
-        transpose(&columns)
-    });
-    for (target, value) in pixmap.pixels_mut().iter_mut().zip(rows.iter().flatten()) {
+    let longest = width.max(height);
+    let mut line = Vec::with_capacity(longest);
+    let mut prefix = Vec::with_capacity(longest.saturating_add(1));
+    for _ in 0..3 {
+        for row in values.chunks_exact_mut(width) {
+            line.clear();
+            line.extend_from_slice(row);
+            running_sums(&line, &mut prefix);
+            for (target, value) in row.iter_mut().zip(blurred(&line, radius, &prefix)) {
+                *target = value;
+            }
+        }
+        for column in 0..width {
+            line.clear();
+            line.extend(values.iter().skip(column).step_by(width).copied());
+            running_sums(&line, &mut prefix);
+            let targets = values.iter_mut().skip(column).step_by(width);
+            for (target, value) in targets.zip(blurred(&line, radius, &prefix)) {
+                *target = value;
+            }
+        }
+    }
+    for (target, value) in pixmap.pixels_mut().iter_mut().zip(&values) {
         let [red, green, blue, alpha] = *value;
         // The sums are premultiplied: divide by alpha to store them straight.
         let straight = |channel: f32| if alpha > 0.0 { channel / alpha } else { 0.0 };
@@ -99,31 +139,35 @@ fn channels(pixel: PremultipliedColorU8) -> [f32; 4] {
         .map(|channel| f32::from(channel) / 255.0)
 }
 
-fn blur_line(
+// Fills `prefix` with the running sums of `line`: prefix[i] is the sum of
+// the first i pixels.
+fn running_sums(
+    line: &[[f32; 4]],
+    prefix: &mut Vec<[f32; 4]>,
+) {
+    prefix.clear();
+    prefix.push([0.0; 4]);
+    let mut sum = [0.0_f32; 4];
+    for pixel in line {
+        sum = add(sum, *pixel);
+        prefix.push(sum);
+    }
+}
+
+// The box average of every pixel of `line` from its running sums.
+fn blurred(
     line: &[[f32; 4]],
     radius: usize,
-) -> Vec<[f32; 4]> {
+    prefix: &[[f32; 4]],
+) -> impl Iterator<Item = [f32; 4]> {
     let window = float(radius.saturating_mul(2).saturating_add(1));
-    // prefix[i] is the sum of the first i pixels.
-    let prefix: Vec<[f32; 4]> = std::iter::once([0.0; 4])
-        .chain(line.iter().scan([0.0_f32; 4], |sum, pixel| {
-            *sum = add(*sum, *pixel);
-            Some(*sum)
-        }))
-        .collect();
-    let at = |index: usize| {
-        prefix
-            .get(index.min(line.len()))
-            .copied()
-            .unwrap_or([0.0; 4])
-    };
-    (0..line.len())
-        .map(|index| {
-            let high = at(index.saturating_add(radius).saturating_add(1));
-            let low = at(index.saturating_sub(radius));
-            add(high, low.map(|value| -value)).map(|value| value / window)
-        })
-        .collect()
+    let length = line.len();
+    let at = move |index: usize| prefix.get(index.min(length)).copied().unwrap_or([0.0; 4]);
+    (0..length).map(move |index| {
+        let high = at(index.saturating_add(radius).saturating_add(1));
+        let low = at(index.saturating_sub(radius));
+        add(high, low.map(|value| -value)).map(|value| value / window)
+    })
 }
 
 fn add(
@@ -133,17 +177,6 @@ fn add(
     let [a, b, c, d] = left;
     let [e, f, g, h] = right;
     [a + e, b + f, c + g, d + h]
-}
-
-fn transpose(rows: &[Vec<[f32; 4]>]) -> Vec<Vec<[f32; 4]>> {
-    let width = rows.first().map_or(0, Vec::len);
-    (0..width)
-        .map(|column| {
-            rows.iter()
-                .filter_map(|row| row.get(column).copied())
-                .collect()
-        })
-        .collect()
 }
 
 fn float(value: usize) -> f32 { f32::from(u16::try_from(value).unwrap_or(u16::MAX)) }
