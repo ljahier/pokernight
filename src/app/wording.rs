@@ -5,6 +5,11 @@ use super::scene::{
     Badge,
     EndReason,
 };
+use crate::cards::Rank;
+use crate::evaluator::{
+    HandCategory,
+    HandRank,
+};
 use crate::paint::Persona;
 
 pub const TITLE: &str = "Poker";
@@ -39,11 +44,7 @@ pub const REBUY: &str = "Se recaver";
 pub const REPLAY: &str = "Rejouer";
 pub const WAITING_DETAIL: &str = "En attente de son action.";
 pub const GAME_OVER: &str = "Partie terminée";
-pub const PREVIEW: &str = "Aperçu";
-pub const SCENE_TURN: &str = "Votre tour";
-pub const SCENE_WAITING: &str = "Attente";
-pub const SCENE_SHOWDOWN: &str = "Abattage";
-pub const SCENE_OVER: &str = "Fin de partie";
+pub const SPLIT_POT: &str = "Pot partagé";
 
 pub fn persona(persona: Persona) -> &'static str {
     match persona {
@@ -141,7 +142,7 @@ pub fn end_reason(
 
 // "+1 240 jetons" or "-300 jetons", after deducting the rebuys.
 pub fn net_result(
-    net: i64,
+    net: i128,
     rebought: u32,
 ) -> String {
     let amount = u32::try_from(net.unsigned_abs()).unwrap_or(u32::MAX);
@@ -152,4 +153,85 @@ pub fn net_result(
     } else {
         format!("{result}, recaves de {} déduites.", chips(rebought))
     }
+}
+
+fn rank_name(rank: Rank) -> &'static str {
+    match rank {
+        Rank::Two => "deux",
+        Rank::Three => "trois",
+        Rank::Four => "quatre",
+        Rank::Five => "cinq",
+        Rank::Six => "six",
+        Rank::Seven => "sept",
+        Rank::Eight => "huit",
+        Rank::Nine => "neuf",
+        Rank::Ten => "dix",
+        Rank::Jack => "valet",
+        Rank::Queen => "dame",
+        Rank::King => "roi",
+        Rank::Ace => "as",
+    }
+}
+
+fn rank_plural(rank: Rank) -> &'static str {
+    match rank {
+        Rank::Jack => "valets",
+        Rank::Queen => "dames",
+        Rank::King => "rois",
+        _ => rank_name(rank),
+    }
+}
+
+// "de rois", "d'as"
+fn of_rank(rank: Rank) -> String {
+    if rank == Rank::Ace {
+        "d'as".to_owned()
+    } else {
+        format!("de {}", rank_plural(rank))
+    }
+}
+
+pub fn pocket_pair(rank: Rank) -> String { format!("Paire {}", of_rank(rank)) }
+
+// "Brelan de rois", "Deux paires, rois et sept", "Quinte flush royale"
+pub fn hand(hand: &HandRank) -> String {
+    let mut ranks = hand.tiebreakers().iter().copied();
+    let top = ranks.next().unwrap_or(Rank::Ace);
+    let second = ranks.next().unwrap_or(Rank::Two);
+    match hand.category() {
+        HandCategory::HighCard => format!("Hauteur {}", rank_name(top)),
+        HandCategory::Pair => format!("Paire {}", of_rank(top)),
+        HandCategory::TwoPair => format!(
+            "Deux paires, {} et {}",
+            rank_plural(top),
+            rank_plural(second)
+        ),
+        HandCategory::ThreeOfAKind => format!("Brelan {}", of_rank(top)),
+        HandCategory::Straight => format!("Quinte hauteur {}", rank_name(top)),
+        HandCategory::Flush => format!("Couleur hauteur {}", rank_name(top)),
+        HandCategory::FullHouse => format!(
+            "Full aux {} par les {}",
+            rank_plural(top),
+            rank_plural(second)
+        ),
+        HandCategory::FourOfAKind => format!("Carré {}", of_rank(top)),
+        HandCategory::StraightFlush if top == Rank::Ace => "Quinte flush royale".to_owned(),
+        HandCategory::StraightFlush => format!("Quinte flush hauteur {}", rank_name(top)),
+    }
+}
+
+// "Vous gagnez 240", "Ada gagne 240" or a split pot.
+pub fn winners(winners: &[(Persona, u32)]) -> String {
+    match winners {
+        [(Persona::Hero, amount)] => format!("Vous gagnez {}", chips(*amount)),
+        [(who, amount)] => format!("{} gagne {}", persona(*who), chips(*amount)),
+        _ => SPLIT_POT.to_owned(),
+    }
+}
+
+pub fn won_with(hand: Option<&HandRank>) -> String {
+    hand.map_or_else(
+        || "Tous les autres se sont couchés.".to_owned(),
+        |hand| format!("Avec {}.", self::hand(hand).to_lowercase()),
+    )
 }

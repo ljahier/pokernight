@@ -153,6 +153,37 @@ pub fn evaluate(cards: &[Card]) -> Result<HandRank, Error> {
     Ok(hand)
 }
 
+// The five cards that make the best hand of `cards`: the ones to light up at a
+// showdown. Of equal fives, the first in the order of `cards` is kept.
+pub fn best_five(cards: &[Card]) -> Result<[Card; HAND_SIZE], Error> {
+    let best = evaluate(cards)?;
+    let count = cards.len();
+    // Every choice of five is the hand minus the cards at two skipped
+    // positions; with five cards there is nothing to skip.
+    let skips: Vec<(usize, usize)> = match count {
+        HAND_SIZE => vec![(count, count)],
+        6 => (0..count).map(|skip| (skip, count)).collect(),
+        _ => (0..count)
+            .flat_map(|first| (first.saturating_add(1)..count).map(move |second| (first, second)))
+            .collect(),
+    };
+    skips
+        .into_iter()
+        .filter_map(|(first, second)| {
+            let five: Vec<Card> = cards
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != first && *index != second)
+                .map(|(_, card)| *card)
+                .collect();
+            <[Card; HAND_SIZE]>::try_from(five).ok()
+        })
+        .find(|five| evaluate(five).is_ok_and(|hand| hand == best))
+        .ok_or(Error::InvalidCardCount {
+            card_count: count,
+        })
+}
+
 // Every straight as a rank bit mask and its ranks from the highest, in the
 // order of `STRAIGHTS`; bit n stands for the rank of ordinal n (two is 0).
 const STRAIGHT_MASKS: [(u16, [u32; HAND_SIZE]); 10] = [
@@ -505,6 +536,23 @@ mod tests {
             hand("9s 9d 9h 4c 4s 4d 2h").to_string(),
             "full house, nines full of fours"
         );
+    }
+
+    #[test]
+    fn best_five_are_the_cards_of_the_best_hand() {
+        let cards: Vec<Card> = "Ks Kd 9h 9c 7s 7d 2h"
+            .split_whitespace()
+            .map(|card| card.parse().expect("valid notation"))
+            .collect();
+        let five = super::best_five(&cards).expect("seven cards");
+        assert_eq!(evaluate(&five), evaluate(&cards));
+        for card in ["Ks", "Kd", "9h", "9c"] {
+            assert!(
+                five.contains(&card.parse().expect("valid notation")),
+                "{card}"
+            );
+        }
+        assert!(super::best_five(&cards[..4]).is_err());
     }
 
     #[test]

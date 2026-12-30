@@ -1,20 +1,21 @@
-// What the table screen shows, independent of where it comes from. For now
-// the scenes are fixed samples; the game engine will produce the same view.
+// What the table screen shows, built from the game.
 
-use crate::cards::{
-    Card,
-    Rank,
-    Suit,
+use super::wording;
+use crate::cards::Card;
+use crate::chips::Chips;
+use crate::evaluator;
+use crate::game::{
+    SeatId,
+    SeatStatus,
 };
 use crate::paint::Persona;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scene {
-    Turn,
-    Waiting,
-    Showdown,
-    Over(EndReason),
-}
+use crate::play::{
+    End,
+    Game,
+    HERO,
+    Move,
+    Phase,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndReason {
@@ -52,7 +53,7 @@ pub struct SeatView {
     pub folded: bool,
     // Face-up cards; a seat in the hand without them shows two backs.
     pub cards: Option<[Card; 2]>,
-    pub hand_name: Option<&'static str>,
+    pub hand_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,8 +75,8 @@ pub enum DockKind {
     Turn {
         to_call: u32,
         current_bet: u32,
-        min_raise_to: u32,
-        max_raise_to: u32,
+        // The lowest and highest raise, when raising is allowed.
+        raise: Option<(u32, u32)>,
     },
     Waiting,
     Showdown {
@@ -138,214 +139,226 @@ pub fn bot_places(bot_count: usize) -> &'static [usize] {
     }
 }
 
-fn card(
-    rank: Rank,
-    suit: Suit,
-) -> Card {
-    Card::new(rank, suit)
+// The persona and the place around the felt of an engine seat: the player
+// at the bottom, the bots in their order.
+pub fn seat_look(
+    seat: SeatId,
+    bot_count: usize,
+) -> (Persona, Place) {
+    match seat.index().checked_sub(1) {
+        None => (Persona::Hero, Place(0)),
+        Some(bot) => (
+            Persona::BOTS.get(bot).copied().unwrap_or(Persona::Ada),
+            Place(bot_places(bot_count).get(bot).copied().unwrap_or(3)),
+        ),
+    }
 }
 
-const HERO_CARDS: [(Rank, Suit); 2] = [(Rank::Ace, Suit::Hearts), (Rank::King, Suit::Clubs)];
-const ADA_CARDS: [(Rank, Suit); 2] = [(Rank::Queen, Suit::Spades), (Rank::Jack, Suit::Spades)];
-const BOARD: [(Rank, Suit); 5] = [
-    (Rank::King, Suit::Hearts),
-    (Rank::Seven, Suit::Spades),
-    (Rank::Two, Suit::Diamonds),
-    (Rank::Nine, Suit::Clubs),
-    (Rank::King, Suit::Diamonds),
-];
+fn shown(amount: Chips) -> u32 { u32::try_from(amount.amount()).unwrap_or(u32::MAX) }
 
-fn cards<const N: usize>(cards: [(Rank, Suit); N]) -> [Card; N] {
-    cards.map(|(rank, suit)| card(rank, suit))
+fn badge(played: Move) -> Badge {
+    match played {
+        Move::Fold => Badge::Fold,
+        Move::Check => Badge::Check,
+        Move::Call => Badge::Call,
+        Move::Bet => Badge::Bet,
+        Move::Raise => Badge::Raise,
+        Move::AllIn => Badge::AllIn,
+    }
 }
 
-// Every card the samples can show, for painting them in advance.
-pub fn sample_cards() -> (Vec<Card>, Vec<Card>) {
-    let hands = [cards(HERO_CARDS), cards(ADA_CARDS)].concat();
-    (hands, cards(BOARD).to_vec())
+// The name of the best hand `hole_cards` make with the board, once it can be
+// named: a pocket pair before the flop, any hand after it.
+fn hand_name(
+    hole_cards: [Card; 2],
+    board: &[Card],
+) -> Option<String> {
+    if board.is_empty() {
+        let [first, second] = hole_cards;
+        return (first.rank == second.rank).then(|| wording::pocket_pair(first.rank));
+    }
+    let cards: Vec<Card> = hole_cards.iter().chain(board).copied().collect();
+    evaluator::evaluate(&cards)
+        .ok()
+        .map(|hand| wording::hand(&hand))
 }
 
-// The sample table for `scene`, at the table size and stakes of `settings`.
-pub fn sample(
-    scene: Scene,
-    settings: Settings,
-    rebought: u32,
-) -> TableView {
-    let big = settings.big_blind;
-    let stack = settings.stack();
-    let bet = big.saturating_mul(6);
-    let raise = big.saturating_mul(18);
-    let preflop_pot = big.saturating_mul(15);
-    let board = cards(BOARD);
-    let hero_cards = cards(HERO_CARDS);
-    let won = preflop_pot.saturating_add(raise.saturating_mul(2));
+// What the table screen shows of `game`.
+pub fn table_view(game: &Game) -> TableView {
+    let table = game.table();
+    let config = game.config();
+    let phase = game.phase();
+    let hand_over = matches!(phase, Phase::HandOver | Phase::Over(_));
+    let outcome = game.outcome();
+    let to_act = table.to_act();
+    let board = table.board().to_vec();
 
-    let places = bot_places(settings.bot_count);
-    let bots = Persona::BOTS
+    let seats = table
+        .seats()
         .iter()
-        .zip(places)
         .enumerate()
-        .map(|(index, (persona, place))| {
-            let first = index == 0;
-            let second = index == 1;
-            let third = index == 2;
-            let (badge, folded, cards) = match scene {
-                Scene::Turn if first => (Some(Badge::Bet), false, None),
-                Scene::Turn if second => (Some(Badge::Call), false, None),
-                Scene::Waiting if second => (Some(Badge::Call), false, None),
-                Scene::Waiting if first => (Some(Badge::Bet), false, None),
-                Scene::Turn if third => (Some(Badge::Check), false, None),
-                Scene::Waiting if third => (Some(Badge::AllIn), false, None),
-                Scene::Showdown | Scene::Over(_) if first => {
-                    (Some(Badge::Shows), false, Some(self::cards(ADA_CARDS)))
-                }
-                Scene::Over(EndReason::WonAll) => (Some(Badge::Out), true, None),
-                _ => (Some(Badge::Fold), true, None),
+        .map(|(index, seat)| {
+            let id = SeatId::new(index);
+            let (persona, place) = seat_look(id, config.bot_count);
+            let hero = id == HERO;
+            let shown_cards = outcome
+                .shown
+                .iter()
+                .find(|shown| shown.seat == id)
+                .map(|shown| shown.hole_cards);
+            let won = hand_over && outcome.wins.iter().any(|win| win.seat == id);
+            let out = seat.status() == SeatStatus::Out;
+            let cards = if hero { seat.hole_cards() } else { shown_cards };
+            let badge = if out {
+                Some(Badge::Out)
+            } else if won {
+                Some(Badge::Wins)
+            } else if hand_over && shown_cards.is_some() {
+                Some(Badge::Shows)
+            } else {
+                game.last_move(id).map(badge)
             };
             SeatView {
-                persona: *persona,
-                place: Place(*place),
-                stack: stack.saturating_sub(if first || second {
-                    bet.saturating_add(big)
-                } else {
-                    big
-                }),
+                persona,
+                place,
+                stack: shown(seat.stack()),
                 badge,
-                acting: scene == Scene::Waiting && first,
-                winner: false,
-                folded,
+                acting: to_act == Some(id),
+                winner: won,
+                folded: out || seat.status() == SeatStatus::Folded,
                 cards,
-                hand_name: (cards.is_some()).then_some("Paire de rois"),
+                hand_name: cards.and_then(|cards| hand_name(cards, &board)),
             }
-        });
+        })
+        .collect();
 
-    let hero_won = matches!(
-        scene,
-        Scene::Showdown | Scene::Over(EndReason::WonAll | EndReason::HandLimit)
-    );
-    let hero_stack = match scene {
-        Scene::Over(EndReason::Busted) => 0,
-        Scene::Over(EndReason::WonAll) => stack.saturating_mul(
-            u32::try_from(settings.bot_count)
-                .unwrap_or(1)
-                .saturating_add(1),
-        ),
-        _ if hero_won => stack.saturating_add(won),
-        _ => stack.saturating_sub(big),
-    };
-    let hero = SeatView {
-        persona: Persona::Hero,
-        place: Place(0),
-        stack: hero_stack,
-        badge: match scene {
-            Scene::Turn => None,
-            Scene::Waiting => Some(Badge::Raise),
-            Scene::Over(EndReason::Busted) => Some(Badge::Out),
-            _ => Some(Badge::Wins),
-        },
-        acting: scene == Scene::Turn,
-        winner: hero_won,
-        folded: false,
-        cards: Some(hero_cards),
-        hand_name: Some(match scene {
-            Scene::Turn | Scene::Waiting => "Paire de rois",
-            _ => "Brelan de rois",
-        }),
-    };
-
-    let flop = board.iter().take(3).copied().collect();
-    let (shown_board, bets, pot) = match scene {
-        Scene::Turn => (
-            flop,
-            vec![
-                (Place(places.first().copied().unwrap_or(3)), bet),
-                (Place(places.get(1).copied().unwrap_or(3)), bet),
-            ],
-            preflop_pot,
-        ),
-        Scene::Waiting => (
-            flop,
-            vec![
-                (Place(0), raise),
-                (Place(places.get(1).copied().unwrap_or(3)), bet),
-            ],
-            preflop_pot,
-        ),
-        _ => (board.to_vec(), Vec::new(), won),
-    };
-    let best = matches!(scene, Scene::Showdown)
-        .then(|| vec![hero_cards[0], hero_cards[1], board[0], board[4], board[3]]);
-    let dealer_place = places.last().copied().unwrap_or(3);
-    let markers = match scene {
-        Scene::Turn | Scene::Waiting => vec![
-            (MarkerKind::Dealer, Place(dealer_place), None),
+    let street_bets: Chips = table.seats().iter().map(|seat| seat.street_bet()).sum();
+    let bets = table
+        .seats()
+        .iter()
+        .enumerate()
+        .filter(|(_, seat)| !seat.street_bet().is_zero())
+        .map(|(index, seat)| {
             (
-                MarkerKind::SmallBlind,
-                Place(0),
-                Some(settings.small_blind()),
-            ),
-            (
-                MarkerKind::BigBlind,
-                Place(places.first().copied().unwrap_or(3)),
-                Some(big),
-            ),
-        ],
-        _ => vec![(MarkerKind::Dealer, Place(dealer_place), None)],
-    };
-    let dock = match scene {
-        Scene::Turn => Dock {
-            kind: DockKind::Turn {
-                to_call: bet,
-                current_bet: bet,
-                min_raise_to: bet.saturating_mul(2),
-                max_raise_to: hero_stack,
-            },
-            headline: String::new(),
-            summary: String::new(),
-        },
-        Scene::Waiting => Dock {
-            kind: DockKind::Waiting,
-            headline: super::wording::thinking("Ada"),
-            summary: super::wording::WAITING_DETAIL.to_owned(),
-        },
-        Scene::Showdown => Dock {
-            kind: DockKind::Showdown {
-                can_rebuy: hero_stack < stack,
-            },
-            headline: format!("Vous gagnez {}", super::wording::chips(won)),
-            summary: "Brelan de rois, as et neuf en kickers. Bat la paire de rois d'Ada."
-                .to_owned(),
-        },
-        Scene::Over(reason) => {
-            let net = i64::from(hero_stack)
-                .saturating_sub(i64::from(stack))
-                .saturating_sub(i64::from(rebought));
-            Dock {
-                kind: DockKind::Over {
-                    can_rebuy: reason == EndReason::Busted,
-                },
-                headline: super::wording::GAME_OVER.to_owned(),
-                summary: format!(
-                    "{} {}",
-                    super::wording::end_reason(reason, settings.hand_limit.unwrap_or(0)),
-                    super::wording::net_result(net, rebought)
-                ),
-            }
-        }
-    };
-    let pot_label = if hero_won {
-        "Vous gagnez".to_owned()
+                seat_look(SeatId::new(index), config.bot_count).1,
+                shown(seat.street_bet()),
+            )
+        })
+        .collect();
+    let won_total: Chips = outcome.wins.iter().map(|win| win.amount).sum();
+    let pot = if hand_over {
+        won_total
     } else {
-        super::wording::POT.to_owned()
+        table.pot().saturating_sub(street_bets)
     };
+
+    let mut markers = Vec::new();
+    if let Some(dealer) = table.dealer() {
+        markers.push((
+            MarkerKind::Dealer,
+            seat_look(dealer, config.bot_count).1,
+            None,
+        ));
+    }
+    if !hand_over {
+        for (kind, (seat, amount)) in [MarkerKind::SmallBlind, MarkerKind::BigBlind]
+            .into_iter()
+            .zip(game.blinds_posted())
+        {
+            markers.push((
+                kind,
+                seat_look(*seat, config.bot_count).1,
+                Some(shown(*amount)),
+            ));
+        }
+    }
+
+    // The winning five light up when a hand was shown down.
+    let best = hand_over
+        .then(|| {
+            let win = outcome.wins.iter().find(|win| win.hand.is_some())?;
+            let hole_cards = table.seat(win.seat).ok()?.hole_cards()?;
+            let cards: Vec<Card> = hole_cards.iter().chain(&board).copied().collect();
+            evaluator::best_five(&cards).ok().map(|five| five.to_vec())
+        })
+        .flatten();
+
+    let dock = dock(game, &phase, shown(pot));
     TableView {
-        seats: std::iter::once(hero).chain(bots).collect(),
-        board: shown_board,
+        seats,
+        board,
         best,
-        pot_label,
-        pot,
+        pot_label: wording::POT.to_owned(),
+        pot: shown(pot),
         bets,
         markers,
         dock,
+    }
+}
+
+fn dock(
+    game: &Game,
+    phase: &Phase,
+    pot: u32,
+) -> Dock {
+    let config = game.config();
+    let table = game.table();
+    match phase {
+        Phase::HeroToAct(legal) => Dock {
+            kind: DockKind::Turn {
+                to_call: shown(legal.call_amount),
+                current_bet: shown(table.current_bet()),
+                raise: legal
+                    .raise
+                    .map(|range| (shown(range.min_to), shown(range.max_to))),
+            },
+            headline: String::new(),
+            summary: wording::to_call(shown(legal.call_amount), pot),
+        },
+        Phase::BotToAct(seat) => Dock {
+            kind: DockKind::Waiting,
+            headline: wording::thinking(wording::persona(seat_look(*seat, config.bot_count).0)),
+            summary: wording::WAITING_DETAIL.to_owned(),
+        },
+        Phase::HandOver => {
+            let outcome = game.outcome();
+            let mut winners: Vec<(SeatId, Chips)> = Vec::new();
+            for win in &outcome.wins {
+                match winners.iter_mut().find(|(seat, _)| *seat == win.seat) {
+                    Some((_, amount)) => *amount = amount.saturating_add(win.amount),
+                    None => winners.push((win.seat, win.amount)),
+                }
+            }
+            let names: Vec<(Persona, u32)> = winners
+                .iter()
+                .map(|(seat, amount)| (seat_look(*seat, config.bot_count).0, shown(*amount)))
+                .collect();
+            let winning_hand = outcome.wins.iter().find_map(|win| win.hand.as_ref());
+            Dock {
+                kind: DockKind::Showdown {
+                    can_rebuy: game.can_rebuy(),
+                },
+                headline: wording::winners(&names),
+                summary: wording::won_with(winning_hand),
+            }
+        }
+        Phase::Over(end) => {
+            let reason = match end {
+                End::Busted => EndReason::Busted,
+                End::WonAll => EndReason::WonAll,
+                End::HandLimit => EndReason::HandLimit,
+            };
+            Dock {
+                kind: DockKind::Over {
+                    can_rebuy: *end == End::Busted,
+                },
+                headline: wording::GAME_OVER.to_owned(),
+                summary: format!(
+                    "{} {}",
+                    wording::end_reason(reason, config.hand_limit.unwrap_or_default()),
+                    wording::net_result(game.net(), shown(game.rebought()))
+                ),
+            }
+        }
     }
 }

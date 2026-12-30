@@ -1,6 +1,6 @@
 // The desktop app: a setup screen and the table, drawn on a 1440 x 960 stage
-// scaled to the window. For now the table plays fixed sample scenes so the
-// look and the flow can be reviewed before the engine is wired in.
+// scaled to the window. The table plays a real game against the bots; each
+// bot decides away from the interface so the window never freezes.
 
 mod scene;
 mod setup;
@@ -25,12 +25,16 @@ use iced::{
     time,
     window,
 };
+use rand::RngExt;
 
 use self::scene::{
     DockKind,
-    EndReason,
-    Scene,
     Settings,
+};
+use crate::chips::Chips;
+use crate::game::{
+    Action,
+    Blinds,
 };
 use crate::paint::{
     self,
@@ -41,6 +45,12 @@ use crate::paint::{
     Glow,
     Persona,
 };
+use crate::play::{
+    self,
+    Game,
+    Phase,
+    Thought,
+};
 
 pub const STAGE_WIDTH: f32 = 1440.0;
 pub const STAGE_HEIGHT: f32 = 960.0;
@@ -49,7 +59,9 @@ pub const STAGE_HEIGHT: f32 = 960.0;
 const WINDOW: Size = Size::new(STAGE_WIDTH, STAGE_HEIGHT);
 const SCALE: f32 = 0.8;
 const MIN_SCALE: f32 = 0.4;
-const WAITING: Duration = Duration::from_millis(2_500);
+// A bot shows it is thinking for at least this long, so its moves can be
+// followed.
+const THINKING_MIN: Duration = Duration::from_millis(700);
 const AUTO_DEAL: Duration = Duration::from_secs(6);
 
 pub fn run() -> iced::Result {
@@ -93,7 +105,7 @@ pub enum Play {
     Raise,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Message {
     Resized(Size),
     Escape,
@@ -103,9 +115,10 @@ pub enum Message {
     Leave,
     Pause,
     Resume,
-    Show(Scene),
     Act(Play),
     RaiseTo(u32),
+    // A bot's decision, with the number of the request it answers.
+    Thought(u64, Thought),
     DealNow,
     Rebuy,
     Replay,
@@ -120,12 +133,14 @@ pub struct App {
     applied_scale: Cell<f32>,
     screen: Screen,
     settings: Settings,
-    scene: Scene,
-    hand_number: u32,
-    rebought: u32,
+    game: Option<Game>,
+    // The number of the last bot request; answers to older ones are dropped.
+    request: u64,
+    thinking: bool,
+    thought: Option<Thought>,
     raise_to: u32,
     paused: bool,
-    // Time spent in the current scene, paused time excluded.
+    // Time spent on the current decision or result, paused time excluded.
     elapsed: Duration,
     last_tick: Option<Instant>,
 }
@@ -137,19 +152,16 @@ impl App {
                 |error| tracing::error!(message = "Painting the materials failed.", %error),
             )
             .ok();
-        Self::new(art)
-    }
-
-    fn new(art: Option<Art>) -> Self {
         let mut app = Self {
             art,
             scale: SCALE,
             applied_scale: Cell::new(SCALE),
             screen: Screen::Setup,
             settings: Settings::default(),
-            scene: Scene::Turn,
-            hand_number: 1,
-            rebought: 0,
+            game: None,
+            request: 0,
+            thinking: false,
+            thought: None,
             raise_to: 0,
             paused: false,
             elapsed: Duration::ZERO,
@@ -178,15 +190,17 @@ impl App {
             .max(MIN_SCALE);
     }
 
+    fn phase(&self) -> Option<Phase> { self.game.as_ref().map(Game::phase) }
+
     fn subscription(&self) -> Subscription<Message> {
         let clock_runs = self.screen == Screen::Table
             && !self.paused
-            && match self.scene {
-                Scene::Turn => self.settings.turn_seconds.is_some(),
-                Scene::Waiting | Scene::Showdown => true,
-                Scene::Over(_) => false,
+            && match self.phase() {
+                Some(Phase::HeroToAct(_)) => self.settings.turn_seconds.is_some(),
+                Some(Phase::BotToAct(_) | Phase::HandOver) => true,
+                Some(Phase::Over(_)) | None => false,
             };
-        let resize = Subscription::batch([
+        let always = Subscription::batch([
             window::resize_events().map(|(_, size)| Message::Resized(size)),
             keyboard::listen().filter_map(|event| match event {
                 keyboard::Event::KeyPressed {
@@ -198,11 +212,11 @@ impl App {
         ]);
         if clock_runs {
             Subscription::batch([
-                resize,
+                always,
                 time::every(Duration::from_millis(100)).map(Message::Tick),
             ])
         } else {
-            resize
+            always
         }
     }
 
@@ -213,27 +227,17 @@ impl App {
         match message {
             Message::Resized(size) => self.resize(size),
             Message::Tick(now) => self.tick(now),
-            Message::Choose(choice) => {
-                self.choose(choice);
-                self.prepare_art();
-            }
-            Message::Start | Message::Replay => {
-                self.screen = Screen::Table;
-                self.hand_number = 1;
-                self.rebought = 0;
-                self.paused = false;
-                self.show(Scene::Turn);
-            }
+            Message::Choose(choice) => self.choose(choice),
+            Message::Start | Message::Replay => self.start(),
             Message::Leave => {
                 self.screen = Screen::Setup;
+                self.game = None;
                 self.paused = false;
+                self.forget_request();
             }
             Message::Escape if self.screen == Screen::Table => {
-                return self.update(if self.paused {
-                    Message::Resume
-                } else {
-                    Message::Pause
-                });
+                self.paused = !self.paused;
+                self.last_tick = None;
             }
             Message::Escape => {}
             Message::Pause => self.paused = true,
@@ -241,18 +245,28 @@ impl App {
                 self.paused = false;
                 self.last_tick = None;
             }
-            Message::Show(scene) => self.show(scene),
-            Message::Act(_) => self.show(Scene::Waiting),
+            Message::Act(play) => self.hero_plays(play),
             Message::RaiseTo(amount) => self.raise_to = amount,
+            Message::Thought(request, thought) => {
+                if request == self.request && self.thinking {
+                    self.thinking = false;
+                    self.thought = Some(thought);
+                }
+            }
             Message::DealNow => self.next_hand(),
             Message::Rebuy => {
-                self.rebought = self.rebought.saturating_add(self.settings.stack());
-                if matches!(self.scene, Scene::Over(_)) {
+                if let Some(game) = self.game.as_mut()
+                    && let Err(error) = game.rebuy()
+                {
+                    tracing::warn!(message = "The rebuy was refused.", %error);
+                }
+                if matches!(self.phase(), Some(Phase::Over(_))) {
                     self.next_hand();
                 }
             }
         }
-        Task::none()
+        self.prepare_art();
+        self.ask_bot()
     }
 
     fn choose(
@@ -269,6 +283,110 @@ impl App {
         }
     }
 
+    fn start(&mut self) {
+        let settings = self.settings;
+        let config = Blinds::build(
+            Chips::new(u64::from(settings.small_blind())),
+            Chips::new(u64::from(settings.big_blind)),
+        )
+        .map(|blinds| play::Config {
+            bot_count: settings.bot_count,
+            blinds,
+            stack: Chips::new(u64::from(settings.stack())),
+            hand_limit: settings.hand_limit,
+        });
+        let game = config
+            .map_err(play::Error::from)
+            .and_then(|config| Game::start(config, rand::rng().random()));
+        match game {
+            Ok(game) => {
+                self.game = Some(game);
+                self.screen = Screen::Table;
+                self.paused = false;
+                self.forget_request();
+                self.decision_starts();
+            }
+            Err(error) => tracing::error!(message = "The game could not start.", %error),
+        }
+    }
+
+    // Drops any bot decision in flight, so a late answer is ignored.
+    fn forget_request(&mut self) {
+        self.request = self.request.wrapping_add(1);
+        self.thinking = false;
+        self.thought = None;
+    }
+
+    // A new decision or result is on the table: its clock starts over.
+    fn decision_starts(&mut self) {
+        self.elapsed = Duration::ZERO;
+        self.last_tick = None;
+        if let Some(Phase::HeroToAct(legal)) = self.phase()
+            && let Some(range) = legal.raise
+        {
+            let table = self.game.as_ref().map(Game::table);
+            let pot = table.map_or(Chips::ZERO, |table| table.pot());
+            let current_bet = table.map_or(Chips::ZERO, |table| table.current_bet());
+            // Start from a raise to three times the bet, or half the pot.
+            let start = if current_bet.is_zero() {
+                Chips::new(pot.amount() / 2)
+            } else {
+                Chips::new(current_bet.amount().saturating_mul(3))
+            };
+            let raise_to = start.clamp(range.min_to, range.max_to.max(range.min_to));
+            self.raise_to = u32::try_from(raise_to.amount()).unwrap_or(u32::MAX);
+        }
+    }
+
+    fn hero_plays(
+        &mut self,
+        play: Play,
+    ) {
+        let Some(Phase::HeroToAct(legal)) = self.phase() else {
+            return;
+        };
+        let action = match play {
+            Play::Fold => Action::Fold,
+            Play::CheckOrCall if legal.can_check() => Action::Check,
+            Play::CheckOrCall => Action::Call,
+            Play::Raise => match legal.raise {
+                Some(range) => Action::Raise {
+                    to: Chips::new(u64::from(self.raise_to)).clamp(range.min_to, range.max_to),
+                },
+                None => return,
+            },
+        };
+        self.hero_acts(action);
+    }
+
+    fn hero_acts(
+        &mut self,
+        action: Action,
+    ) {
+        if let Some(game) = self.game.as_mut()
+            && let Err(error) = game.act(action)
+        {
+            tracing::warn!(message = "The action was refused.", %error);
+        }
+        self.decision_starts();
+    }
+
+    // Sends the bot to act its spot to think it over, once.
+    fn ask_bot(&mut self) -> Task<Message> {
+        if self.thinking || self.thought.is_some() {
+            return Task::none();
+        }
+        let Some(request) = self.game.as_mut().and_then(Game::request) else {
+            return Task::none();
+        };
+        self.request = self.request.wrapping_add(1);
+        self.thinking = true;
+        let number = self.request;
+        Task::perform(async move { play::think(request) }, move |thought| {
+            Message::Thought(number, thought)
+        })
+    }
+
     fn tick(
         &mut self,
         now: Instant,
@@ -278,12 +396,28 @@ impl App {
             .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
         self.last_tick = Some(now);
         self.elapsed = self.elapsed.saturating_add(step);
-        match self.scene {
-            Scene::Turn if self.turn_left().is_some_and(|left| left.is_zero()) => {
-                self.show(Scene::Waiting)
+        match self.phase() {
+            // Out of time, the player checks when free to, or folds.
+            Some(Phase::HeroToAct(legal))
+                if self.turn_left().is_some_and(|left| left.is_zero()) =>
+            {
+                self.hero_acts(if legal.can_check() {
+                    Action::Check
+                } else {
+                    Action::Fold
+                });
             }
-            Scene::Waiting if self.elapsed >= WAITING => self.show(Scene::Showdown),
-            Scene::Showdown if self.elapsed >= AUTO_DEAL => self.next_hand(),
+            Some(Phase::BotToAct(_)) if self.elapsed >= THINKING_MIN => {
+                if let Some(thought) = self.thought.take() {
+                    if let Some(game) = self.game.as_mut()
+                        && let Err(error) = game.play(thought)
+                    {
+                        tracing::warn!(message = "The bot's move was refused.", %error);
+                    }
+                    self.decision_starts();
+                }
+            }
+            Some(Phase::HandOver) if self.elapsed >= AUTO_DEAL => self.next_hand(),
             _ => {}
         }
     }
@@ -294,50 +428,34 @@ impl App {
     }
 
     fn next_hand(&mut self) {
-        let limit_reached = self
-            .settings
-            .hand_limit
-            .is_some_and(|limit| self.hand_number >= limit);
-        if limit_reached {
-            self.show(Scene::Over(EndReason::HandLimit));
-        } else {
-            self.hand_number = self.hand_number.saturating_add(1);
-            self.show(Scene::Turn);
-        }
-    }
-
-    fn show(
-        &mut self,
-        scene: Scene,
-    ) {
-        self.scene = scene;
-        self.elapsed = Duration::ZERO;
-        self.last_tick = None;
-        if let DockKind::Turn {
-            current_bet,
-            min_raise_to,
-            max_raise_to,
-            ..
-        } = self.view_model().dock.kind
+        if let Some(game) = self.game.as_mut()
+            && let Err(error) = game.next_hand()
         {
-            // Start from half the pot, as the presets do.
-            self.raise_to = current_bet
-                .saturating_mul(3)
-                .clamp(min_raise_to, max_raise_to.max(min_raise_to));
+            tracing::error!(message = "The next hand could not be dealt.", %error);
         }
-        self.prepare_art();
+        self.forget_request();
+        self.decision_starts();
     }
 
-    fn view_model(&self) -> scene::TableView {
-        scene::sample(self.scene, self.settings, self.rebought)
-    }
-
-    // Paints the cards, chips and avatars the samples use.
+    // Paints the cards on the table, the chips and the avatars before they
+    // are shown.
     fn prepare_art(&mut self) {
         let Some(art) = self.art.as_mut() else {
             return;
         };
-        let (hands, board) = scene::sample_cards();
+        let (hands, board) = self.game.as_ref().map_or_else(
+            || (Vec::new(), Vec::new()),
+            |game| {
+                let table = game.table();
+                let hands = table
+                    .seats()
+                    .iter()
+                    .filter_map(|seat| seat.hole_cards())
+                    .flatten()
+                    .collect();
+                (hands, table.board().to_vec())
+            },
+        );
         let looks = [CardLook::Plain, CardLook::Best, CardLook::Dimmed];
         let cards = paint::card_keys(&hands, CardSize::Hand, &looks)
             .into_iter()
@@ -360,26 +478,31 @@ impl App {
         let Some(art) = self.art.as_ref() else {
             return iced::widget::text(wording::ART_FAILED).into();
         };
-        let content = match self.screen {
-            Screen::Setup => setup::view(art, self.settings),
-            Screen::Table => table::view(
-                art,
-                &table::State {
-                    settings: self.settings,
-                    scene: self.scene,
-                    hand_number: self.hand_number,
-                    table: self.view_model(),
-                    raise_to: self.raise_to,
-                    paused: self.paused,
-                    turn_share: self.turn_left().zip(self.settings.turn_seconds).map(
-                        |(left, total)| {
-                            left.as_secs_f32()
-                                / f32::from(u16::try_from(total).unwrap_or(u16::MAX)).max(1.0)
-                        },
-                    ),
-                    deal_in: AUTO_DEAL.saturating_sub(self.elapsed),
-                },
-            ),
+        let content = match (self.screen, self.game.as_ref()) {
+            (Screen::Table, Some(game)) => {
+                let view = scene::table_view(game);
+                let hero_turn = matches!(view.dock.kind, DockKind::Turn { .. });
+                table::view(
+                    art,
+                    &table::State {
+                        settings: self.settings,
+                        hand_number: game.hand_number(),
+                        table: view,
+                        raise_to: self.raise_to,
+                        paused: self.paused,
+                        turn_share: self
+                            .turn_left()
+                            .zip(self.settings.turn_seconds)
+                            .filter(|_| hero_turn)
+                            .map(|(left, total)| {
+                                left.as_secs_f32()
+                                    / f32::from(u16::try_from(total).unwrap_or(u16::MAX)).max(1.0)
+                            }),
+                        deal_in: AUTO_DEAL.saturating_sub(self.elapsed),
+                    },
+                )
+            }
+            _ => setup::view(art, self.settings),
         };
         stage::room(art, content)
     }

@@ -5,4 +5,5 @@ pub mod chips;
 pub mod evaluator;
 pub mod game;
 pub mod paint;
+pub mod play;
 pub mod solver;

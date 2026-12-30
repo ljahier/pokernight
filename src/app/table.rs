@@ -33,7 +33,6 @@ use super::scene::{
     DockKind,
     MarkerKind,
     Place,
-    Scene,
     SeatView,
     Settings,
     TableView,
@@ -66,7 +65,6 @@ use crate::paint::{
 
 pub struct State {
     pub settings: Settings,
-    pub scene: Scene,
     pub hand_number: u32,
     pub table: TableView,
     pub raise_to: u32,
@@ -145,8 +143,7 @@ pub fn view(
     let mut layers = Layers::new()
         .sprite_corner(&art.table, (0.0, 0.0))
         .at(32.0, 26.0, top_bar(state))
-        .at(1440.0 - 32.0 - 114.0, 26.0, menu_button())
-        .at(32.0, 100.0, scene_switcher(state.scene));
+        .at(1440.0 - 32.0 - 114.0, 26.0, menu_button());
 
     layers = pot(layers, art, table);
     layers = board(layers, art, table);
@@ -191,31 +188,6 @@ fn menu_button() -> Element<'static, Message> {
     ui::action(Tone::Dark, Size::Small, wording::MENU, None, Message::Pause)
         .width(114)
         .into()
-}
-
-// Review aid: jumps straight to any moment of a hand.
-fn scene_switcher(current: Scene) -> Element<'static, Message> {
-    let scenes = [
-        (Scene::Turn, wording::SCENE_TURN.to_owned()),
-        (Scene::Waiting, wording::SCENE_WAITING.to_owned()),
-        (Scene::Showdown, wording::SCENE_SHOWDOWN.to_owned()),
-        (
-            Scene::Over(super::scene::EndReason::Busted),
-            wording::SCENE_OVER.to_owned(),
-        ),
-    ];
-    let chosen = scenes
-        .iter()
-        .map(|(scene, _)| *scene)
-        .find(|scene| std::mem::discriminant(scene) == std::mem::discriminant(&current))
-        .unwrap_or(current);
-    column![
-        ui::label(wording::PREVIEW),
-        ui::choices(&scenes, chosen, Message::Show)
-    ]
-    .spacing(6)
-    .width(460)
-    .into()
 }
 
 fn pot(
@@ -439,7 +411,7 @@ fn seat_view(
                     );
                 }
             }
-            if let Some(name) = seat.hand_name {
+            if let Some(name) = seat.hand_name.clone() {
                 let (label_x, label_y) = if hero {
                     (236.0, 70.0)
                 } else if upper {
@@ -580,9 +552,8 @@ fn dock(state: &State) -> Element<'static, Message> {
         DockKind::Turn {
             to_call,
             current_bet,
-            min_raise_to,
-            max_raise_to,
-        } => turn_dock(state, to_call, current_bet, min_raise_to, max_raise_to),
+            raise,
+        } => turn_dock(state, to_call, current_bet, raise),
         DockKind::Waiting => headline(&table.dock.headline, &table.dock.summary),
         DockKind::Showdown {
             can_rebuy,
@@ -690,9 +661,10 @@ fn turn_dock(
     state: &State,
     to_call: u32,
     current_bet: u32,
-    min_raise_to: u32,
-    max_raise_to: u32,
+    raise: Option<(u32, u32)>,
 ) -> Element<'static, Message> {
+    let can_raise = raise.is_some();
+    let (min_raise_to, max_raise_to) = raise.unwrap_or_default();
     let pot = state.table.pot;
     let raise_to = state.raise_to;
     // "Raise to" amount for a share of the pot once the call is in.
@@ -726,34 +698,39 @@ fn turn_dock(
             .style(style::timer_bar);
         info = info.push(container(bar).width(166).height(6).style(style::well));
     }
-    let raise = column![
-        row![
-            ui::choices(&presets, raise_to, Message::RaiseTo),
-            container(ui::styled(
-                wording::chips(raise_to),
-                18.0,
-                style::BOLD,
-                style::STACK
-            ))
-            .width(80)
-            .height(42)
-            .padding([0.0, 12.0])
-            .align_x(Alignment::End)
-            .align_y(Alignment::Center)
-            .style(style::well),
+    let raise: Element<'static, Message> = if can_raise {
+        column![
+            row![
+                ui::choices(&presets, raise_to, Message::RaiseTo),
+                container(ui::styled(
+                    wording::chips(raise_to),
+                    18.0,
+                    style::BOLD,
+                    style::STACK
+                ))
+                .width(80)
+                .height(42)
+                .padding([0.0, 12.0])
+                .align_x(Alignment::End)
+                .align_y(Alignment::Center)
+                .style(style::well),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            slider(
+                min_raise_to..=max_raise_to.max(min_raise_to),
+                raise_to,
+                Message::RaiseTo
+            )
+            .step(state.settings.big_blind.max(1))
+            .style(style::raise_slider),
         ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-        slider(
-            min_raise_to..=max_raise_to.max(min_raise_to),
-            raise_to,
-            Message::RaiseTo
-        )
-        .step(state.settings.big_blind.max(1))
-        .style(style::raise_slider),
-    ]
-    .spacing(14)
-    .width(Length::Fill);
+        .spacing(14)
+        .width(Length::Fill)
+        .into()
+    } else {
+        Space::new().width(Length::Fill).into()
+    };
     let (call_caption, call_detail) = if to_call == 0 {
         (wording::CHECK, None)
     } else {
@@ -786,15 +763,17 @@ fn turn_dock(
                 Message::Act(Play::CheckOrCall)
             )
             .width(120),
+        ]
+        .push(can_raise.then(|| {
             ui::action(
                 Tone::Gold,
                 Size::Large,
                 raise_caption,
                 Some(wording::chips(raise_to)),
-                Message::Act(Play::Raise)
+                Message::Act(Play::Raise),
             )
-            .width(140),
-        ]
+            .width(140)
+        }))
         .spacing(10),
     ]
     .spacing(24)
