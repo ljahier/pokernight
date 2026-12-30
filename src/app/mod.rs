@@ -75,12 +75,30 @@ pub fn run() -> iced::Result {
         .window(window::Settings {
             size: WINDOW,
             resizable: true,
+            icon: icon(),
             ..window::Settings::default()
         })
         .default_font(style::INTER)
         .subscription(App::subscription)
         .scale_factor(App::scale_factor)
         .run()
+}
+
+// The window's icon. macOS shows no window icons, so there it has no effect.
+fn icon() -> Option<window::Icon> {
+    let icon =
+        paint::icon()
+            .map_err(|error| error.to_string())
+            .and_then(|(rgba, width, height)| {
+                window::icon::from_rgba(rgba, width, height).map_err(|error| error.to_string())
+            });
+    match icon {
+        Ok(icon) => Some(icon),
+        Err(error) => {
+            tracing::warn!(message = "The window icon could not be painted.", %error);
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -4,6 +4,7 @@
 
 mod card;
 mod chip;
+mod icon;
 mod leather;
 mod raster;
 mod room;
@@ -45,6 +46,7 @@ pub use self::chip::{
     ChipArt,
     ChipColor,
 };
+pub use self::icon::icon;
 pub use self::token::{
     AvatarArt,
     Glow,
@@ -88,6 +90,19 @@ struct Fonts {
     display: ttf_parser::Face<'static>,
 }
 
+impl Fonts {
+    fn load() -> Result<Self, Error> {
+        Ok(Self {
+            rank: ttf_parser::Face::parse(INTER_EXTRA_BOLD, 0).map_err(|_| Error::Font {
+                name: "Inter ExtraBold",
+            })?,
+            display: ttf_parser::Face::parse(PLAYFAIR_BOLD, 0).map_err(|_| Error::Font {
+                name: "Playfair Display Bold",
+            })?,
+        })
+    }
+}
+
 // The photos, already filtered as the design uses them.
 struct Textures {
     parquet: Pixmap,
@@ -96,6 +111,29 @@ struct Textures {
     // Velour in grey, laid over the felt colour: grayscale, contrast(1.4),
     // brightness(1.2).
     felt_weave: Pixmap,
+}
+
+impl Textures {
+    fn load() -> Result<Self, Error> {
+        let texture = |bytes, name| {
+            raster::decode_jpeg(bytes).ok_or(Error::Texture {
+                name,
+            })
+        };
+        let mut leather_dark = texture(LEATHER, "leather")?;
+        raster::filter(&mut leather_dark, |channels| {
+            saturate(channels, 0.9).map(|channel| channel * 0.62)
+        });
+        let mut felt_weave = texture(FELT, "felt")?;
+        raster::filter(&mut felt_weave, |channels| {
+            saturate(channels, 0.0).map(|channel| ((channel - 0.5) * 1.4 + 0.5) * 1.2)
+        });
+        Ok(Self {
+            parquet: texture(PARQUET, "parquet")?,
+            leather_dark,
+            felt_weave,
+        })
+    }
 }
 
 // Every image the screens use. Cards, chips and avatars are cached by key;
@@ -121,32 +159,8 @@ pub struct Art {
 
 impl Art {
     pub fn build() -> Result<Self, Error> {
-        let fonts = Fonts {
-            rank: ttf_parser::Face::parse(INTER_EXTRA_BOLD, 0).map_err(|_| Error::Font {
-                name: "Inter ExtraBold",
-            })?,
-            display: ttf_parser::Face::parse(PLAYFAIR_BOLD, 0).map_err(|_| Error::Font {
-                name: "Playfair Display Bold",
-            })?,
-        };
-        let texture = |bytes, name| {
-            raster::decode_jpeg(bytes).ok_or(Error::Texture {
-                name,
-            })
-        };
-        let mut leather_dark = texture(LEATHER, "leather")?;
-        raster::filter(&mut leather_dark, |channels| {
-            saturate(channels, 0.9).map(|channel| channel * 0.62)
-        });
-        let mut felt_weave = texture(FELT, "felt")?;
-        raster::filter(&mut felt_weave, |channels| {
-            saturate(channels, 0.0).map(|channel| ((channel - 0.5) * 1.4 + 0.5) * 1.2)
-        });
-        let textures = Textures {
-            parquet: texture(PARQUET, "parquet")?,
-            leather_dark,
-            felt_weave,
-        };
+        let fonts = Fonts::load()?;
+        let textures = Textures::load()?;
         Ok(Self {
             floor: room::floor(&textures)?,
             table: room::table(&textures, &fonts, true)?,

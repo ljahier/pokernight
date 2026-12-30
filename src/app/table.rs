@@ -419,14 +419,20 @@ fn seat_view(
                 } else {
                     (194.0, -62.0)
                 };
-                layers = layers.centered(
-                    (left + label_x, top + label_y + 13.0),
-                    280.0,
-                    28.0,
-                    container(ui::styled(name, 14.0, style::SEMIBOLD, style::BRASS_LIGHT))
-                        .padding([4.0, 12.0])
-                        .style(style::pill(6.0)),
-                );
+                let pill = container(ui::styled(name, 14.0, style::SEMIBOLD, style::BRASS_LIGHT))
+                    .padding([4.0, 12.0])
+                    .style(style::pill(6.0));
+                layers = if hero {
+                    // Beside the player's avatar, growing to the right so a
+                    // long name never slides under it.
+                    layers.at(
+                        left + label_x - 90.0,
+                        top + label_y,
+                        container(pill).center_y(Length::Fixed(28.0)),
+                    )
+                } else {
+                    layers.centered((left + label_x, top + label_y + 13.0), 280.0, 28.0, pill)
+                };
             }
         }
         None if !seat.folded => {

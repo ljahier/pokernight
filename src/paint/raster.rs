@@ -22,14 +22,7 @@ use tiny_skia::{
 // as a PNG: iced decodes it once to upload it to the GPU and drops the
 // decoded pixels, so only the compressed copy stays in memory.
 pub fn handle(pixmap: &Pixmap) -> Handle {
-    let rgba: Vec<u8> = pixmap
-        .pixels()
-        .iter()
-        .flat_map(|pixel| {
-            let color = pixel.demultiply();
-            [color.red(), color.green(), color.blue(), color.alpha()]
-        })
-        .collect();
+    let rgba = straight(pixmap);
     let (width, height) = (pixmap.width(), pixmap.height());
     let mut png = Vec::new();
     let encoder =
@@ -41,6 +34,18 @@ pub fn handle(pixmap: &Pixmap) -> Handle {
             Handle::from_rgba(width, height, rgba)
         }
     }
+}
+
+// The pixels as straight RGBA bytes, row by row.
+pub fn straight(pixmap: &Pixmap) -> Vec<u8> {
+    pixmap
+        .pixels()
+        .iter()
+        .flat_map(|pixel| {
+            let color = pixel.demultiply();
+            [color.red(), color.green(), color.blue(), color.alpha()]
+        })
+        .collect()
 }
 
 pub fn decode_jpeg(bytes: &[u8]) -> Option<Pixmap> {

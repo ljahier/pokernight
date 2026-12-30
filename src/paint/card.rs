@@ -164,6 +164,36 @@ fn dim([red, green, blue]: [f32; 3]) -> [f32; 3] {
     [red, green, blue].map(|channel| (gray + (channel - gray) * 0.8) * 0.78)
 }
 
+// A card lying on the table, with its shadow: `transform` takes the card's
+// own units, 76 x 106, to the canvas.
+pub(super) fn lay(
+    pixmap: &mut Pixmap,
+    fonts: &Fonts,
+    card: Card,
+    transform: Transform,
+) {
+    let Some(outline) = rounded(0.0, 0.0, WIDTH, HEIGHT, 7.0) else {
+        return;
+    };
+    for shadow in [
+        Shadow {
+            dx: 0.0,
+            dy: 6.0,
+            blur: 10,
+            color: rgba(0, 0, 0, 0.5),
+        },
+        Shadow {
+            dx: 0.0,
+            dy: 1.0,
+            blur: 1,
+            color: rgba(0, 0, 0, 0.35),
+        },
+    ] {
+        drop_shadow(pixmap, &outline, transform, &shadow);
+    }
+    draw_face(pixmap, fonts, card, transform);
+}
+
 fn draw_face(
     pixmap: &mut Pixmap,
     fonts: &Fonts,
