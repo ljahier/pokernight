@@ -35,10 +35,10 @@ use crate::solver::{
 };
 
 pub const HERO: SeatId = SeatId::new(0);
-// What a bot may spend on one decision.
+// What one decision may spend; the time limit is what bounds it in practice.
 const BOT_BUDGET: Budget = Budget {
-    iteration_max: 20_000,
-    time_limit: Some(Duration::from_millis(900)),
+    iteration_max: 2_000_000,
+    time_limit: Some(Duration::from_millis(1_200)),
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -107,8 +107,9 @@ pub struct Outcome {
     pub shown: Vec<Shown>,
 }
 
-// Everything a bot needs to decide, taken from the game so the decision can
-// be computed away from it.
+// Everything needed to solve the spot of the seat to act, taken from the game
+// so it can be computed away from it. For a bot it gives its move; for the
+// player it gives the reading the bots make of their action.
 #[derive(Debug, Clone)]
 pub struct Request {
     pub seat: SeatId,
@@ -125,8 +126,8 @@ pub struct Thought {
     solution: Option<Solution>,
 }
 
-// Solves the bot's spot and draws its action from the strategy; the most
-// passive legal action stands in when no strategy can be computed.
+// Solves the spot and draws an action from the strategy; the most passive
+// legal action stands in when no strategy can be computed.
 pub fn think(request: Request) -> Thought { decide(request, BOT_BUDGET) }
 
 fn decide(
@@ -238,18 +239,24 @@ impl Game {
             .saturating_sub(i128::from(self.rebought.amount()))
     }
 
+    // Plays the player's action. With the solved spot, the bots read it as
+    // they read each other's: the hands that would play it become likelier.
     pub fn act(
         &mut self,
         action: Action,
+        reading: Option<Thought>,
     ) -> Result<(), Error> {
+        if let Some(reading) = reading
+            && reading.seat == HERO
+        {
+            self.learn(&reading, action);
+        }
         self.apply(HERO, action)
     }
 
-    // What the bot to act needs to decide, if a bot is to act.
+    // What the seat to act needs to decide, if a hand is in progress.
     pub fn request(&mut self) -> Option<Request> {
-        let Phase::BotToAct(seat) = self.phase() else {
-            return None;
-        };
+        let seat = self.table.to_act()?;
         let hole_cards = self.table.seat(seat).ok()?.hole_cards()?;
         Some(Request {
             seat,
@@ -272,12 +279,20 @@ impl Game {
                 answered: thought.seat,
             });
         }
+        self.learn(&thought, thought.action);
+        self.apply(thought.seat, thought.action)
+    }
+
+    fn learn(
+        &mut self,
+        thought: &Thought,
+        action: Action,
+    ) {
         if let Some(solution) = &thought.solution
             && let Some(range) = self.ranges.get_mut(thought.seat.index())
         {
-            solution.update_range(range, thought.action);
+            solution.update_range(range, action);
         }
-        self.apply(thought.seat, thought.action)
     }
 
     pub fn can_rebuy(&self) -> bool {
@@ -486,7 +501,7 @@ mod tests {
                     } else {
                         Action::Call
                     };
-                    game.act(action).expect("legal action");
+                    game.act(action, None).expect("legal action");
                 }
                 Phase::BotToAct(seat) => {
                     let legal = game.table().legal_actions().expect("someone acts");
@@ -568,7 +583,7 @@ mod tests {
         // The player folds every spot of the hand until it ends.
         while let Phase::HeroToAct(_) | Phase::BotToAct(_) = game.phase() {
             match game.phase() {
-                Phase::HeroToAct(_) => game.act(Action::Fold).expect("legal"),
+                Phase::HeroToAct(_) => game.act(Action::Fold, None).expect("legal"),
                 Phase::BotToAct(seat) => game
                     .play(Thought {
                         seat,
@@ -617,6 +632,40 @@ mod tests {
     }
 
     #[test]
+    fn the_bots_read_the_players_action() {
+        let mut game = Game::start(config(2, None), 17).expect("valid game");
+        while let Phase::BotToAct(_) = game.phase() {
+            let request = game.request().expect("a bot is to act");
+            game.play(decide(request, small_budget()))
+                .expect("legal action");
+        }
+        let Phase::HeroToAct(legal) = game.phase() else {
+            panic!("the player should be to act");
+        };
+        let reading = decide(game.request().expect("the player acts"), small_budget());
+        let raise = legal.raise.expect("a raise is open preflop");
+        game.act(
+            Action::Raise {
+                to: raise.max_to,
+            },
+            Some(reading),
+        )
+        .expect("legal action");
+        let range = game.ranges.get(HERO.index()).expect("the player's range");
+        let weights = range.weights();
+        let spread = weights.iter().copied().fold(0.0_f64, f64::max)
+            - weights.iter().copied().fold(f64::MAX, f64::min);
+        assert!(spread > 0.0, "the range was not narrowed");
+    }
+
+    fn small_budget() -> Budget {
+        Budget {
+            iteration_max: 200,
+            time_limit: None,
+        }
+    }
+
+    #[test]
     fn a_bot_decides_a_legal_action() {
         let mut game = Game::start(config(2, None), 13).expect("valid game");
         while let Phase::HeroToAct(legal) = game.phase() {
@@ -625,7 +674,7 @@ mod tests {
             } else {
                 Action::Call
             };
-            game.act(action).expect("legal");
+            game.act(action, None).expect("legal");
         }
         let legal = game.table().legal_actions().expect("a bot acts");
         let request = game.request().expect("a bot is to act");

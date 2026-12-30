@@ -421,7 +421,7 @@ fn seat_view(
                 };
                 layers = layers.centered(
                     (left + label_x, top + label_y + 13.0),
-                    180.0,
+                    280.0,
                     28.0,
                     container(ui::styled(name, 14.0, style::SEMIBOLD, style::BRASS_LIGHT))
                         .padding([4.0, 12.0])

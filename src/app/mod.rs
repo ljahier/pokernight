@@ -117,7 +117,7 @@ pub enum Message {
     Resume,
     Act(Play),
     RaiseTo(u32),
-    // A bot's decision, with the number of the request it answers.
+    // A solved spot, with the number of the request it answers.
     Thought(u64, Thought),
     DealNow,
     Rebuy,
@@ -363,15 +363,19 @@ impl App {
         &mut self,
         action: Action,
     ) {
+        // The reading of the player's spot, if it is ready in time.
+        let reading = self.thought.take();
+        self.forget_request();
         if let Some(game) = self.game.as_mut()
-            && let Err(error) = game.act(action)
+            && let Err(error) = game.act(action, reading)
         {
             tracing::warn!(message = "The action was refused.", %error);
         }
         self.decision_starts();
     }
 
-    // Sends the bot to act its spot to think it over, once.
+    // Has the spot of the seat to act solved, once: the bot's move, or the
+    // reading of the player's.
     fn ask_bot(&mut self) -> Task<Message> {
         if self.thinking || self.thought.is_some() {
             return Task::none();
