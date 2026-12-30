@@ -39,14 +39,19 @@ use crate::cards::{
 // The drawing is 76 x 106 units, the board size.
 const WIDTH: f32 = 76.0;
 const HEIGHT: f32 = 106.0;
+const CARD_WIDTH: u16 = 76;
+const CARD_HEIGHT: u16 = 106;
 const MARGIN: u16 = 40;
-const CANVAS_WIDTH: u16 = 156;
-const CANVAS_HEIGHT: u16 = 186;
+// The player's own cards are larger, so they need more room for the shadow.
+const HERO_MARGIN: u16 = 56;
+const HERO_SCALE: f32 = 1.3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CardSize {
     Board,
     Hand,
+    // The player's own two cards, larger than the board.
+    Hero,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,6 +81,8 @@ pub fn tilt_of(
         (CardSize::Board, _) => 0,
         (CardSize::Hand, 0) => -6,
         (CardSize::Hand, _) => 6,
+        (CardSize::Hero, 0) => -4,
+        (CardSize::Hero, _) => 4,
     }
 }
 
@@ -99,12 +106,16 @@ pub fn face(
     fonts: &Fonts,
     key: CardArt,
 ) -> Result<Sprite, Error> {
-    let margin = f32::from(MARGIN);
-    let mut pixmap = canvas(CANVAS_WIDTH, CANVAS_HEIGHT)?;
-    let (width_scale, height_scale) = match key.size {
-        CardSize::Board => (1.0, 1.0),
-        CardSize::Hand => (72.0 / WIDTH, 100.0 / HEIGHT),
+    let (width_scale, height_scale, margin_units) = match key.size {
+        CardSize::Board => (1.0, 1.0, MARGIN),
+        CardSize::Hand => (72.0 / WIDTH, 100.0 / HEIGHT, MARGIN),
+        CardSize::Hero => (HERO_SCALE, HERO_SCALE, HERO_MARGIN),
     };
+    let margin = f32::from(margin_units);
+    let mut pixmap = canvas(
+        CARD_WIDTH.saturating_add(margin_units.saturating_mul(2)),
+        CARD_HEIGHT.saturating_add(margin_units.saturating_mul(2)),
+    )?;
     // Design pixels: centred in the canvas, sized, then tilted around the
     // centre.
     let center = (margin + WIDTH / 2.0, margin + HEIGHT / 2.0);

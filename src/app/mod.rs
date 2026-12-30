@@ -2,6 +2,7 @@
 // scaled to the window. The table plays a real game against the bots; each
 // bot decides away from the interface so the window never freezes.
 
+mod motion;
 mod scene;
 mod setup;
 mod stage;
@@ -27,9 +28,11 @@ use iced::{
 };
 use rand::RngExt;
 
+use self::motion::Motion;
 use self::scene::{
     DockKind,
     Settings,
+    TableView,
 };
 use crate::chips::Chips;
 use crate::game::{
@@ -59,6 +62,8 @@ pub const STAGE_HEIGHT: f32 = 960.0;
 const WINDOW: Size = Size::new(STAGE_WIDTH, STAGE_HEIGHT);
 const SCALE: f32 = 0.8;
 const MIN_SCALE: f32 = 0.4;
+// The player's timer turns red for its last seconds.
+const TURN_LOW: Duration = Duration::from_secs(5);
 // A bot shows it is thinking for at least this long, so its moves can be
 // followed.
 const THINKING_MIN: Duration = Duration::from_millis(700);
@@ -123,12 +128,23 @@ pub enum Play {
     Raise,
 }
 
+// The keys of the table: 1, 2 and 3 for the player's actions, N or Enter to
+// deal the next hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    Play(Play),
+    Deal,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     // The window's size, from a resize or a check of it.
     Resized(Size),
     Escape,
+    Key(Shortcut),
     Tick(Instant),
+    // A frame while the table moves.
+    Frame(Instant),
     Choose(Choice),
     Start,
     Leave,
@@ -158,10 +174,16 @@ pub struct App {
     thinking: bool,
     thought: Option<Thought>,
     raise_to: u32,
+    // Folding while checking is free was asked once and waits for a second
+    // press.
+    fold_armed: bool,
     paused: bool,
     // Time spent on the current decision or result, paused time excluded.
     elapsed: Duration,
     last_tick: Option<Instant>,
+    // The table's motion from the last change, and the time it is drawn at.
+    motion: Motion,
+    now: Instant,
 }
 
 impl App {
@@ -182,9 +204,12 @@ impl App {
             thinking: false,
             thought: None,
             raise_to: 0,
+            fold_armed: false,
             paused: false,
             elapsed: Duration::ZERO,
             last_tick: None,
+            motion: Motion::default(),
+            now: Instant::now(),
         };
         app.prepare_art();
         app
@@ -231,22 +256,39 @@ impl App {
             };
         let always = Subscription::batch([
             window::resize_events().map(|(_, size)| Message::Resized(size)),
-            keyboard::listen().filter_map(|event| match event {
-                keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            keyboard::listen().filter_map(|event| {
+                let keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
                     ..
-                } => Some(Message::Escape),
-                _ => None,
+                } = event
+                else {
+                    return None;
+                };
+                if modifiers.command() || modifiers.control() || modifiers.alt() {
+                    return None;
+                }
+                match key.as_ref() {
+                    keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Message::Escape),
+                    keyboard::Key::Named(keyboard::key::Named::Enter) => {
+                        Some(Message::Key(Shortcut::Deal))
+                    }
+                    keyboard::Key::Character("1") => Some(Message::Key(Shortcut::Play(Play::Fold))),
+                    keyboard::Key::Character("2") => {
+                        Some(Message::Key(Shortcut::Play(Play::CheckOrCall)))
+                    }
+                    keyboard::Key::Character("3") => {
+                        Some(Message::Key(Shortcut::Play(Play::Raise)))
+                    }
+                    keyboard::Key::Character("n" | "N") => Some(Message::Key(Shortcut::Deal)),
+                    _ => None,
+                }
             }),
         ]);
-        if clock_runs {
-            Subscription::batch([
-                always,
-                time::every(Duration::from_millis(100)).map(Message::Tick),
-            ])
-        } else {
-            always
-        }
+        let clock = clock_runs.then(|| time::every(Duration::from_millis(100)).map(Message::Tick));
+        let frames = (self.screen == Screen::Table && self.motion.is_running(self.now))
+            .then(|| window::frames().map(Message::Frame));
+        Subscription::batch(std::iter::once(always).chain(clock).chain(frames))
     }
 
     fn update(
@@ -254,12 +296,31 @@ impl App {
         message: Message,
     ) -> Task<Message> {
         let mut tasks = Vec::new();
+        // Shortcuts work at the table only, and not while it is paused.
+        let message = match message {
+            Message::Key(_) if self.screen != Screen::Table || self.paused => return Task::none(),
+            Message::Key(Shortcut::Play(play)) => Message::Act(play),
+            Message::Key(Shortcut::Deal) => Message::DealNow,
+            other => other,
+        };
+        let changes_table = matches!(
+            message,
+            Message::Tick(_)
+                | Message::Act(_)
+                | Message::DealNow
+                | Message::Rebuy
+                | Message::Start
+                | Message::Replay
+        );
+        let before = changes_table.then(|| self.table_view()).flatten();
         match message {
             Message::Resized(size) => tasks.push(self.resize(size)),
             Message::Tick(now) => self.tick(now),
+            Message::Frame(now) => self.now = now,
             Message::Choose(choice) => self.choose(choice),
             Message::Start | Message::Replay => self.start(),
             Message::Leave => {
+                self.motion = Motion::default();
                 self.screen = Screen::Setup;
                 self.game = None;
                 self.paused = false;
@@ -269,7 +330,7 @@ impl App {
                 self.paused = !self.paused;
                 self.last_tick = None;
             }
-            Message::Escape => {}
+            Message::Escape | Message::Key(_) => {}
             Message::Pause => self.paused = true,
             Message::Resume => {
                 self.paused = false;
@@ -283,7 +344,8 @@ impl App {
                     self.thought = Some(thought);
                 }
             }
-            Message::DealNow => self.next_hand(),
+            Message::DealNow if !self.motion.is_running(Instant::now()) => self.next_hand(),
+            Message::DealNow => {}
             Message::Rebuy => {
                 if let Some(game) = self.game.as_mut()
                     && let Err(error) = game.rebuy()
@@ -295,9 +357,31 @@ impl App {
                 }
             }
         }
+        if changes_table {
+            self.stage(before);
+        }
         self.prepare_art();
         tasks.push(self.ask_bot());
         Task::batch(tasks)
+    }
+
+    fn table_view(&self) -> Option<TableView> { self.game.as_ref().map(scene::table_view) }
+
+    // Starts the motion from what the table showed `before` to what it shows
+    // now, if anything changed.
+    fn stage(
+        &mut self,
+        before: Option<TableView>,
+    ) {
+        let Some(after) = self.table_view() else {
+            return;
+        };
+        if before.as_ref() == Some(&after) {
+            return;
+        }
+        let now = Instant::now();
+        self.now = now;
+        self.motion = Motion::between(before.as_ref(), &after, now);
     }
 
     fn choose(
@@ -351,6 +435,7 @@ impl App {
     // A new decision or result is on the table: its clock starts over.
     fn decision_starts(&mut self) {
         self.elapsed = Duration::ZERO;
+        self.fold_armed = false;
         self.last_tick = None;
         if let Some(Phase::HeroToAct(legal)) = self.phase()
             && let Some(range) = legal.raise
@@ -376,6 +461,13 @@ impl App {
         let Some(Phase::HeroToAct(legal)) = self.phase() else {
             return;
         };
+        if self.motion.is_running(Instant::now()) {
+            return;
+        }
+        if play == Play::Fold && legal.can_check() && !self.fold_armed {
+            self.fold_armed = true;
+            return;
+        }
         let action = match play {
             Play::Fold => Action::Fold,
             Play::CheckOrCall if legal.can_check() => Action::Check,
@@ -430,6 +522,11 @@ impl App {
             .last_tick
             .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
         self.last_tick = Some(now);
+        self.now = now;
+        // The clock of a decision or result starts once the table is still.
+        if self.motion.is_running(now) {
+            return;
+        }
         self.elapsed = self.elapsed.saturating_add(step);
         match self.phase() {
             // Out of time, the player checks when free to, or folds.
@@ -478,23 +575,33 @@ impl App {
         let Some(art) = self.art.as_mut() else {
             return;
         };
-        let (hands, board) = self.game.as_ref().map_or_else(
-            || (Vec::new(), Vec::new()),
-            |game| {
+        let looks = [CardLook::Plain, CardLook::Best, CardLook::Dimmed];
+        // Each hand is keyed on its own, as a card's tilt depends on its
+        // place in the hand.
+        let cards: Vec<_> = self
+            .game
+            .as_ref()
+            .map(|game| {
                 let table = game.table();
                 let hands = table
                     .seats()
                     .iter()
-                    .filter_map(|seat| seat.hole_cards())
+                    .enumerate()
+                    .filter_map(|(index, seat)| {
+                        let size = if index == play::HERO.index() {
+                            CardSize::Hero
+                        } else {
+                            CardSize::Hand
+                        };
+                        seat.hole_cards()
+                            .map(|cards| paint::card_keys(&cards, size, &looks))
+                    });
+                hands
                     .flatten()
-                    .collect();
-                (hands, table.board().to_vec())
-            },
-        );
-        let looks = [CardLook::Plain, CardLook::Best, CardLook::Dimmed];
-        let cards = paint::card_keys(&hands, CardSize::Hand, &looks)
-            .into_iter()
-            .chain(paint::card_keys(&board, CardSize::Board, &looks));
+                    .chain(paint::card_keys(table.board(), CardSize::Board, &looks))
+                    .collect()
+            })
+            .unwrap_or_default();
         let chips = table::chip_keys();
         let avatars = std::iter::once(Persona::Hero)
             .chain(Persona::BOTS)
@@ -534,7 +641,12 @@ impl App {
                                     / f32::from(u16::try_from(total).unwrap_or(u16::MAX)).max(1.0)
                             }),
                         deal_in: AUTO_DEAL.saturating_sub(self.elapsed),
+                        turn_low: hero_turn && self.turn_left().is_some_and(|left| left < TURN_LOW),
+                        fold_armed: self.fold_armed,
+                        elapsed: self.elapsed,
                     },
+                    &self.motion,
+                    self.now,
                 )
             }
             _ => setup::view(art, self.settings),

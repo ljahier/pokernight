@@ -70,6 +70,14 @@ pub enum Move {
     AllIn,
 }
 
+// A move and its amount: the total a bet or raise goes to, or the chips a
+// call puts in. Folds and checks have none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastMove {
+    pub kind: Move,
+    pub amount: Option<Chips>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
     Busted,
@@ -163,7 +171,9 @@ pub struct Game {
     rng: StdRng,
     hands_dealt: u32,
     rebought: Chips,
-    moves: Vec<Option<Move>>,
+    moves: Vec<Option<LastMove>>,
+    // The seat that moved last in the current betting round.
+    last_actor: Option<SeatId>,
     // The small then the big blind of the current hand.
     blinds_posted: Vec<(SeatId, Chips)>,
     outcome: Outcome,
@@ -191,6 +201,7 @@ impl Game {
             hands_dealt: 0,
             rebought: Chips::ZERO,
             moves: vec![None; seat_count],
+            last_actor: None,
             blinds_posted: Vec::new(),
             outcome: Outcome::default(),
             end: None,
@@ -211,8 +222,14 @@ impl Game {
     pub fn last_move(
         &self,
         seat: SeatId,
-    ) -> Option<Move> {
+    ) -> Option<LastMove> {
         self.moves.get(seat.index()).copied().flatten()
+    }
+
+    // The latest move of the current betting round and who made it.
+    pub fn last_action(&self) -> Option<(SeatId, LastMove)> {
+        let seat = self.last_actor?;
+        Some((seat, self.last_move(seat)?))
     }
 
     pub fn blinds_posted(&self) -> &[(SeatId, Chips)] { &self.blinds_posted }
@@ -372,6 +389,7 @@ impl Game {
                     ..
                 } => {
                     self.moves.fill(None);
+                    self.last_actor = None;
                     self.blinds_posted.clear();
                     self.outcome = Outcome::default();
                 }
@@ -381,29 +399,42 @@ impl Game {
                 } => self.blinds_posted.push((*seat, *amount)),
                 Event::Folded {
                     seat,
-                } => self.set_move(*seat, Move::Fold),
+                } => self.set_move(*seat, Move::Fold, None),
                 Event::Checked {
                     seat,
-                } => self.set_move(*seat, Move::Check),
+                } => self.set_move(*seat, Move::Check, None),
                 Event::Called {
                     seat,
+                    amount,
                     all_in,
-                    ..
-                } => self.set_move(*seat, if *all_in { Move::AllIn } else { Move::Call }),
+                } => self.set_move(
+                    *seat,
+                    if *all_in { Move::AllIn } else { Move::Call },
+                    Some(*amount),
+                ),
                 Event::Bet {
                     seat,
+                    amount,
                     all_in,
-                    ..
-                } => self.set_move(*seat, if *all_in { Move::AllIn } else { Move::Bet }),
+                } => self.set_move(
+                    *seat,
+                    if *all_in { Move::AllIn } else { Move::Bet },
+                    Some(*amount),
+                ),
                 Event::Raised {
                     seat,
+                    to,
                     all_in,
-                    ..
-                } => self.set_move(*seat, if *all_in { Move::AllIn } else { Move::Raise }),
+                } => self.set_move(
+                    *seat,
+                    if *all_in { Move::AllIn } else { Move::Raise },
+                    Some(*to),
+                ),
                 // A new round clears what the seats still in it did.
                 Event::StreetDealt {
                     ..
                 } => {
+                    self.last_actor = None;
                     for (index, last) in self.moves.iter_mut().enumerate() {
                         let still_acting = self
                             .table
@@ -443,10 +474,15 @@ impl Game {
     fn set_move(
         &mut self,
         seat: SeatId,
-        played: Move,
+        kind: Move,
+        amount: Option<Chips>,
     ) {
         if let Some(last) = self.moves.get_mut(seat.index()) {
-            *last = Some(played);
+            *last = Some(LastMove {
+                kind,
+                amount,
+            });
+            self.last_actor = Some(seat);
         }
     }
 }
@@ -462,8 +498,10 @@ mod tests {
         Error,
         Game,
         HERO,
+        LastMove,
         Move,
         Phase,
+        SeatId,
         Thought,
         decide,
     };
@@ -490,35 +528,44 @@ mod tests {
             .saturating_add(game.table().pot().amount())
     }
 
+    // Plays `action` for `seat`: the player's move, or a bot's answer.
+    fn act_as(
+        game: &mut Game,
+        seat: SeatId,
+        action: Action,
+    ) {
+        if seat == HERO {
+            game.act(action, None).expect("legal action");
+        } else {
+            game.play(Thought {
+                seat,
+                action,
+                solution: None,
+            })
+            .expect("legal action");
+        }
+    }
+
+    // Checks when free to, calls otherwise.
+    fn passive_action(game: &Game) -> (SeatId, Action) {
+        let legal = game.table().legal_actions().expect("someone acts");
+        let action = if legal.can_check() {
+            Action::Check
+        } else {
+            Action::Call
+        };
+        (legal.seat, action)
+    }
+
     // Plays the current hand to its end: everyone checks or calls, the player
     // as the bots, with the bots' moves sent as their answers.
     fn play_out_passively(game: &mut Game) {
         for _ in 0..200 {
-            match game.phase() {
-                Phase::HeroToAct(legal) => {
-                    let action = if legal.can_check() {
-                        Action::Check
-                    } else {
-                        Action::Call
-                    };
-                    game.act(action, None).expect("legal action");
-                }
-                Phase::BotToAct(seat) => {
-                    let legal = game.table().legal_actions().expect("someone acts");
-                    let action = if legal.can_check() {
-                        Action::Check
-                    } else {
-                        Action::Call
-                    };
-                    game.play(Thought {
-                        seat,
-                        action,
-                        solution: None,
-                    })
-                    .expect("legal action");
-                }
-                Phase::HandOver | Phase::Over(_) => return,
+            if let Phase::HandOver | Phase::Over(_) = game.phase() {
+                return;
             }
+            let (seat, action) = passive_action(game);
+            act_as(game, seat, action);
         }
         panic!("the hand did not end");
     }
@@ -601,7 +648,13 @@ mod tests {
                 Phase::HandOver | Phase::Over(_) => {}
             }
         }
-        assert_eq!(game.last_move(HERO), Some(Move::Fold));
+        assert_eq!(
+            game.last_move(HERO),
+            Some(LastMove {
+                kind: Move::Fold,
+                amount: None,
+            })
+        );
         assert!(game.can_rebuy());
         let lost = 1_000_u64.saturating_sub(game.hero_stack().amount());
         game.rebuy().expect("between hands");
@@ -656,6 +709,60 @@ mod tests {
         let spread = weights.iter().copied().fold(0.0_f64, f64::max)
             - weights.iter().copied().fold(f64::MAX, f64::min);
         assert!(spread > 0.0, "the range was not narrowed");
+    }
+
+    // The moves carry their amounts: a raise its total, a call the chips it
+    // adds, a check none; the latest one names its seat.
+    #[test]
+    fn moves_record_their_amounts_and_the_last_actor() {
+        let mut game = Game::start(config(2, None), 21).expect("valid game");
+        assert_eq!(game.last_action(), None);
+        let raiser = game.table().to_act().expect("someone acts");
+        let raise_to = Chips::new(30);
+        act_as(
+            &mut game,
+            raiser,
+            Action::Raise {
+                to: raise_to,
+            },
+        );
+        let raised = LastMove {
+            kind: Move::Raise,
+            amount: Some(raise_to),
+        };
+        assert_eq!(game.last_move(raiser), Some(raised));
+        assert_eq!(game.last_action(), Some((raiser, raised)));
+
+        let caller = game.table().to_act().expect("someone acts");
+        let call_amount = game
+            .table()
+            .legal_actions()
+            .expect("a decision")
+            .call_amount;
+        act_as(&mut game, caller, Action::Call);
+        assert_eq!(
+            game.last_action(),
+            Some((
+                caller,
+                LastMove {
+                    kind: Move::Call,
+                    amount: Some(call_amount),
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn a_new_street_clears_the_last_action() {
+        let mut game = Game::start(config(1, None), 23).expect("valid game");
+        let board_before = game.table().board().len();
+        while game.table().board().len() == board_before {
+            let (seat, action) = passive_action(&game);
+            act_as(&mut game, seat, action);
+        }
+        assert_eq!(game.last_action(), None);
+        let check = game.table().legal_actions().expect("a decision");
+        assert!(check.can_check());
     }
 
     fn small_budget() -> Budget {

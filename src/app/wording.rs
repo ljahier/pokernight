@@ -30,6 +30,8 @@ pub const PAUSED_DETAIL: &str = "Le minuteur et les bots sont arrêtés. Échap 
 pub const YOUR_TURN: &str = "Votre tour";
 pub const POT: &str = "Pot";
 pub const FOLD: &str = "Se coucher";
+// Folding when checking is free asks for a second press.
+pub const FOLD_CONFIRM: &str = "Vraiment ?";
 pub const CHECK: &str = "Parole";
 pub const CALL: &str = "Suivre";
 pub const BET: &str = "Miser";
@@ -45,6 +47,8 @@ pub const REPLAY: &str = "Rejouer";
 pub const WAITING_DETAIL: &str = "En attente de son action.";
 pub const GAME_OVER: &str = "Partie terminée";
 pub const SPLIT_POT: &str = "Pot partagé";
+pub const DEALING: &str = "Distribution";
+pub const SHOWDOWN: &str = "Abattage";
 
 pub fn persona(persona: Persona) -> &'static str {
     match persona {
@@ -127,6 +131,43 @@ pub fn badge(badge: Badge) -> &'static str {
         Badge::Shows => "Montre",
         Badge::Out => "Éliminé",
     }
+}
+
+// "Relance 60": a badge and the amount of its move.
+pub fn badge_with(
+    badge: Badge,
+    amount: Option<u32>,
+) -> String {
+    match amount {
+        Some(amount) => format!("{} {}", self::badge(badge), chips(amount)),
+        None => self::badge(badge).to_owned(),
+    }
+}
+
+// "Ada relance à 60", "Vous suivez 20", "Basile se couche."
+pub fn action_line(
+    who: Persona,
+    played: Badge,
+    amount: Option<u32>,
+) -> String {
+    let amount = amount.map(chips).unwrap_or_default();
+    let hero = who == Persona::Hero;
+    let verb = match (played, hero) {
+        (Badge::Fold, true) => "vous couchez".to_owned(),
+        (Badge::Fold, false) => "se couche".to_owned(),
+        (Badge::Check, true) => "passez".to_owned(),
+        (Badge::Check, false) => "passe".to_owned(),
+        (Badge::Call, true) => format!("suivez {amount}"),
+        (Badge::Call, false) => format!("suit {amount}"),
+        (Badge::Bet, true) => format!("misez {amount}"),
+        (Badge::Bet, false) => format!("mise {amount}"),
+        (Badge::Raise, true) => format!("relancez à {amount}"),
+        (Badge::Raise, false) => format!("relance à {amount}"),
+        (Badge::AllIn, true) => format!("faites tapis à {amount}"),
+        (Badge::AllIn, false) => format!("fait tapis à {amount}"),
+        (Badge::Wins | Badge::Shows | Badge::Out, _) => badge(played).to_lowercase(),
+    };
+    format!("{} {}.", persona(who), verb.trim_end())
 }
 
 pub fn end_reason(

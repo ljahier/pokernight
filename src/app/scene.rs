@@ -42,12 +42,20 @@ pub enum Badge {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Place(pub usize);
 
-#[derive(Debug, Clone)]
+impl Place {
+    pub const HERO: Self = Self(0);
+
+    pub fn is_hero(self) -> bool { self == Self::HERO }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatView {
     pub persona: Persona,
     pub place: Place,
     pub stack: u32,
     pub badge: Option<Badge>,
+    // The amount of the move the badge shows, if it has one.
+    pub badge_amount: Option<u32>,
     pub acting: bool,
     pub winner: bool,
     pub folded: bool,
@@ -63,7 +71,7 @@ pub enum MarkerKind {
     BigBlind,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dock {
     pub kind: DockKind,
     pub headline: String,
@@ -87,8 +95,10 @@ pub enum DockKind {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableView {
+    // The number of the hand, from 1.
+    pub hand: u32,
     pub seats: Vec<SeatView>,
     pub board: Vec<Card>,
     // The winning five at a showdown.
@@ -98,6 +108,40 @@ pub struct TableView {
     pub bets: Vec<(Place, u32)>,
     pub markers: Vec<(MarkerKind, Place, Option<u32>)>,
     pub dock: Dock,
+}
+
+impl TableView {
+    pub fn hand_over(&self) -> bool {
+        matches!(
+            self.dock.kind,
+            DockKind::Showdown { .. } | DockKind::Over { .. }
+        )
+    }
+
+    pub fn seat(
+        &self,
+        place: Place,
+    ) -> Option<&SeatView> {
+        self.seats.iter().find(|seat| seat.place == place)
+    }
+
+    // Where the dealer button sits.
+    pub fn dealer(&self) -> Option<Place> {
+        self.markers
+            .iter()
+            .find(|(kind, ..)| *kind == MarkerKind::Dealer)
+            .map(|(_, place, _)| *place)
+    }
+
+    pub fn bet(
+        &self,
+        place: Place,
+    ) -> u32 {
+        self.bets
+            .iter()
+            .find(|(at, _)| *at == place)
+            .map_or(0, |(_, amount)| *amount)
+    }
 }
 
 // The choices of the setup screen.
@@ -146,7 +190,7 @@ pub fn seat_look(
     bot_count: usize,
 ) -> (Persona, Place) {
     match seat.index().checked_sub(1) {
-        None => (Persona::Hero, Place(0)),
+        None => (Persona::Hero, Place::HERO),
         Some(bot) => (
             Persona::BOTS.get(bot).copied().unwrap_or(Persona::Ada),
             Place(bot_places(bot_count).get(bot).copied().unwrap_or(3)),
@@ -209,20 +253,25 @@ pub fn table_view(game: &Game) -> TableView {
             let won = hand_over && outcome.wins.iter().any(|win| win.seat == id);
             let out = seat.status() == SeatStatus::Out;
             let cards = if hero { seat.hole_cards() } else { shown_cards };
-            let badge = if out {
-                Some(Badge::Out)
+            let last_move = game.last_move(id);
+            let (badge, badge_amount) = if out {
+                (Some(Badge::Out), None)
             } else if won {
-                Some(Badge::Wins)
+                (Some(Badge::Wins), None)
             } else if hand_over && shown_cards.is_some() {
-                Some(Badge::Shows)
+                (Some(Badge::Shows), None)
             } else {
-                game.last_move(id).map(badge)
+                (
+                    last_move.map(|played| badge(played.kind)),
+                    last_move.and_then(|played| played.amount).map(shown),
+                )
             };
             SeatView {
                 persona,
                 place,
                 stack: shown(seat.stack()),
                 badge,
+                badge_amount,
                 acting: to_act == Some(id),
                 winner: won,
                 folded: out || seat.status() == SeatStatus::Folded,
@@ -285,6 +334,7 @@ pub fn table_view(game: &Game) -> TableView {
 
     let dock = dock(game, &phase, shown(pot));
     TableView {
+        hand: game.hand_number(),
         seats,
         board,
         best,
@@ -318,7 +368,16 @@ fn dock(
         Phase::BotToAct(seat) => Dock {
             kind: DockKind::Waiting,
             headline: wording::thinking(wording::persona(seat_look(*seat, config.bot_count).0)),
-            summary: wording::WAITING_DETAIL.to_owned(),
+            summary: game.last_action().map_or_else(
+                || wording::WAITING_DETAIL.to_owned(),
+                |(actor, played)| {
+                    wording::action_line(
+                        seat_look(actor, config.bot_count).0,
+                        badge(played.kind),
+                        played.amount.map(shown),
+                    )
+                },
+            ),
         },
         Phase::HandOver => {
             let outcome = game.outcome();

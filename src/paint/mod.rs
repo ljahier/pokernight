@@ -151,6 +151,8 @@ pub struct Art {
     pub dealer: Sprite,
     pub blind: Sprite,
     pub backs: [Sprite; 2],
+    // An upright back, turned into any card as it is dealt or shown.
+    pub back: Sprite,
     pub slot: Sprite,
     cards: HashMap<CardArt, Sprite>,
     chips: HashMap<ChipArt, Sprite>,
@@ -173,6 +175,7 @@ impl Art {
             dealer: token::dealer()?,
             blind: token::blind()?,
             backs: [card::back(6.0)?, card::back(16.0)?],
+            back: card::back(0.0)?,
             slot: card::slot()?,
             fonts,
             cards: HashMap::new(),

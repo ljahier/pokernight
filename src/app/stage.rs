@@ -90,16 +90,55 @@ impl Layers {
         )
     }
 
+    // `sprite` centred on (x, y) and stretched by `scale` across and down,
+    // for cards turning over. Near the right or bottom edge, where a placed
+    // widget would be squeezed, it is shown unscaled.
+    pub fn sprite_scaled(
+        self,
+        sprite: &Sprite,
+        center: (f32, f32),
+        scale: (f32, f32),
+        opacity: f32,
+    ) -> Self {
+        let width = sprite.width * scale.0.max(0.0);
+        let height = sprite.height * scale.1.max(0.0);
+        let origin = (center.0 - width / 2.0, center.1 - height / 2.0);
+        if origin.0 + width > STAGE_WIDTH || origin.1 + height > STAGE_HEIGHT {
+            return self.sprite(sprite, center, opacity);
+        }
+        if width < 0.5 || height < 0.5 {
+            return self;
+        }
+        self.at(
+            origin.0,
+            origin.1,
+            image(sprite.handle.clone())
+                .width(width)
+                .height(height)
+                .content_fit(ContentFit::Fill)
+                .opacity(opacity),
+        )
+    }
+
     // `sprite` with the object's own top-left corner at (x, y).
     pub fn sprite_corner(
         self,
         sprite: &Sprite,
         corner: (f32, f32),
     ) -> Self {
+        self.sprite_corner_faded(sprite, corner, 1.0)
+    }
+
+    pub fn sprite_corner_faded(
+        self,
+        sprite: &Sprite,
+        corner: (f32, f32),
+        opacity: f32,
+    ) -> Self {
         self.image(
             sprite,
             (corner.0 - sprite.margin, corner.1 - sprite.margin),
-            1.0,
+            opacity,
         )
     }
 

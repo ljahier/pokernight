@@ -1,7 +1,10 @@
 // The table screen: seats around the felt, the board, the pot and the bets,
 // and the leather dock at the bottom for the current moment of the hand.
 
-use std::time::Duration;
+use std::time::{
+    Duration,
+    Instant,
+};
 
 use iced::widget::canvas::{
     self,
@@ -10,6 +13,7 @@ use iced::widget::canvas::{
     Path,
     Stroke,
 };
+use iced::widget::text::Wrapping;
 use iced::widget::{
     Space,
     column,
@@ -28,6 +32,11 @@ use iced::{
     mouse,
 };
 
+use super::motion::{
+    Motion,
+    Target,
+    lerp,
+};
 use super::scene::{
     Badge,
     DockKind,
@@ -72,6 +81,12 @@ pub struct State {
     // Share of the player's thinking time left, when it is limited.
     pub turn_share: Option<f32>,
     pub deal_in: Duration,
+    // The player's time is nearly out.
+    pub turn_low: bool,
+    // A free fold was asked once and waits for confirmation.
+    pub fold_armed: bool,
+    // Time spent on the current decision, for the acting seat's ring.
+    pub elapsed: Duration,
 }
 
 // Places around the felt, clockwise from the bottom (the validated design).
@@ -100,6 +115,14 @@ const MARKER_SPOTS: [(f32, f32); 6] = [
     (1019.0, 489.0),
 ];
 const CENTER: (f32, f32) = (720.0, 368.0);
+const POT: (f32, f32) = (720.0, 256.0);
+const RING_PERIOD_SECONDS: f32 = 1.2;
+// The upright back stretched to a board card, 46 x 64 to 76 x 106.
+const BOARD_BACK_SCALE: (f32, f32) = (76.0 / 46.0, 106.0 / 64.0);
+// The player's cards, right of their avatar: the centre of each card from the
+// seat's centre, and how far above it they sit.
+const HERO_CARD_OFFSETS: [f32; 2] = [158.0, 226.0];
+const HERO_CARD_RISE: f32 = -40.0;
 const DOCK_X: f32 = 190.0;
 const DOCK_Y: f32 = 786.0;
 const DOCK_WIDTH: f32 = 1060.0;
@@ -138,29 +161,141 @@ fn pot_chip(color: ChipColor) -> ChipArt {
 pub fn view(
     art: &Art,
     state: &State,
+    motion: &Motion,
+    now: Instant,
 ) -> Element<'static, Message> {
-    let table = &state.table;
+    let table = &presented(&state.table, motion, now);
+    let running = motion.is_running(now);
     let mut layers = Layers::new()
         .sprite_corner(&art.table, (0.0, 0.0))
         .at(32.0, 26.0, top_bar(state))
         .at(1440.0 - 32.0 - 114.0, 26.0, menu_button());
 
-    layers = pot(layers, art, table);
-    layers = board(layers, art, table);
-    for (place, amount) in &table.bets {
-        layers = bet(layers, art, *place, *amount);
-    }
+    // Known from the result before it is shown, for the chips to travel to.
+    let winners: Vec<Place> = state
+        .table
+        .seats
+        .iter()
+        .filter(|seat| seat.winner)
+        .map(|seat| seat.place)
+        .collect();
+    layers = pot(layers, art, table, &winners, motion, now);
+    layers = board(layers, art, table, motion, now);
+    layers = bets(layers, art, table, motion, now);
     layers = markers(layers, art, table);
+    let context = SeatContext {
+        dealer: dealer_spot(table),
+        ring: RingLook {
+            share: state.turn_share,
+            low: state.turn_low,
+            elapsed: state.elapsed,
+        },
+    };
     for seat in &table.seats {
-        layers = seat_view(layers, art, seat, table.best.as_deref(), state.turn_share);
+        layers = seat_view(
+            layers,
+            art,
+            seat,
+            table.best.as_deref(),
+            context,
+            motion,
+            now,
+        );
     }
+    let dock = if running {
+        moving_dock(table, motion)
+    } else {
+        dock(state)
+    };
     layers = layers
         .sprite_corner(&art.dock, (DOCK_X, DOCK_Y))
-        .at(DOCK_X, DOCK_Y, dock(state));
+        .at(DOCK_X, DOCK_Y, dock);
     if state.paused {
         layers = pause(layers);
     }
     layers.into_element()
+}
+
+// What the table shows at `now`: the stacks and the pot count up or down as
+// the chips travel, and the result, the winning five and the hand names wait
+// until the cards they depend on are turned.
+fn presented(
+    table: &TableView,
+    motion: &Motion,
+    now: Instant,
+) -> TableView {
+    let settled = motion.settled(now);
+    let board_done = motion.board_done(now);
+    let running = motion.is_running(now);
+    let mut shown = table.clone();
+    if !settled {
+        shown.best = None;
+    }
+    shown.pot = motion.pot(table.pot, now);
+    for seat in &mut shown.seats {
+        let place = seat.place;
+        seat.stack = motion.stack(place, seat.stack, now);
+        let revealed = motion.done(Target::Reveal(place), now);
+        let dealt = motion.done(
+            Target::Deal {
+                place,
+                card: 1,
+            },
+            now,
+        );
+        if !settled {
+            seat.winner = false;
+            if seat.badge == Some(Badge::Wins) {
+                seat.badge = (!place.is_hero() && seat.cards.is_some()).then_some(Badge::Shows);
+            }
+        }
+        if !revealed && seat.badge == Some(Badge::Shows) {
+            seat.badge = None;
+        }
+        if !(board_done && revealed && dealt) {
+            seat.hand_name = None;
+        }
+        if running {
+            seat.acting = false;
+        }
+    }
+    shown
+}
+
+fn dealer_spot(table: &TableView) -> (f32, f32) {
+    table
+        .dealer()
+        .map_or(CENTER, |place| spot(&MARKER_SPOTS, place))
+}
+
+// While the table moves the player cannot act yet: the dock says what is
+// happening.
+fn moving_dock(
+    table: &TableView,
+    motion: &Motion,
+) -> Element<'static, Message> {
+    let (headline, summary) = if motion.dealing() {
+        (wording::DEALING.to_owned(), String::new())
+    } else {
+        match table.dock.kind {
+            DockKind::Waiting => (table.dock.headline.clone(), table.dock.summary.clone()),
+            DockKind::Turn {
+                ..
+            } => (wording::YOUR_TURN.to_owned(), String::new()),
+            DockKind::Showdown {
+                ..
+            }
+            | DockKind::Over {
+                ..
+            } => (wording::SHOWDOWN.to_owned(), String::new()),
+        }
+    };
+    container(headline_view(&headline, &summary))
+        .width(DOCK_WIDTH)
+        .height(DOCK_HEIGHT)
+        .padding([0.0, 28.0])
+        .align_y(Alignment::Center)
+        .into()
 }
 
 fn top_bar(state: &State) -> Element<'static, Message> {
@@ -194,10 +329,12 @@ fn pot(
     layers: Layers,
     art: &Art,
     table: &TableView,
+    winners: &[Place],
+    motion: &Motion,
+    now: Instant,
 ) -> Layers {
     let width = 300.0;
-    let center = (720.0, 256.0);
-    let left = center.0 - width / 2.0;
+    let left = POT.0 - width / 2.0;
     let content = row![
         Space::new().width(118),
         ui::label(&table.pot_label),
@@ -212,20 +349,37 @@ fn pot(
     .align_y(Alignment::Center);
     let mut layers = layers.at(
         left,
-        center.1 - 27.0,
+        POT.1 - 27.0,
         container(content)
             .width(width)
             .height(54)
             .align_y(Alignment::Center)
             .style(style::pill(27.0)),
     );
+    // Once won, the chips travel to the winners and are gone.
+    let payout = motion.progress(Target::Payout, now);
+    if payout.is_some_and(|share| share >= 1.0) {
+        return layers;
+    }
+    let winners: Vec<(f32, f32)> = winners.iter().map(|place| spot(&PLACES, *place)).collect();
     for (index, color) in (0_u8..).zip(POT_CHIPS) {
         if let Some(chip) = art.chip(pot_chip(color)) {
             let x = left + 14.0 + f32::from(index) * 34.0;
-            layers = layers.sprite_corner(
-                chip,
-                (x, center.1 + 12.0 - (chip.height - 2.0 * chip.margin)),
-            );
+            let corner = (x, POT.1 + 12.0 - (chip.height - 2.0 * chip.margin));
+            let (corner, opacity) = match (
+                payout,
+                winners.get(usize::from(index).checked_rem(winners.len()).unwrap_or(0)),
+            ) {
+                (Some(share), Some(winner)) => (
+                    (
+                        lerp(corner.0, corner.0 + winner.0 - POT.0, share),
+                        lerp(corner.1, corner.1 + winner.1 - POT.1, share),
+                    ),
+                    1.0 - share * share * share,
+                ),
+                _ => (corner, 1.0),
+            };
+            layers = layers.sprite_corner_faded(chip, corner, opacity);
         }
     }
     layers
@@ -235,6 +389,8 @@ fn board(
     mut layers: Layers,
     art: &Art,
     table: &TableView,
+    motion: &Motion,
+    now: Instant,
 ) -> Layers {
     let x_at = |index: u8| 510.0 + 38.0 + f32::from(index) * 86.0;
     for index in 0..5_u8 {
@@ -249,9 +405,24 @@ fn board(
             tilt: 0,
             look,
         };
-        if let Some(sprite) = art.card(key) {
-            layers = layers.sprite(sprite, (x_at(index), CENTER.1 - lift), 1.0);
-        }
+        let center = (x_at(index), CENTER.1 - lift);
+        let turn = motion.progress(Target::Board(usize::from(index)), now);
+        let Some(sprite) = art.card(key) else {
+            continue;
+        };
+        layers = match turn {
+            Some(share) if share <= 0.0 => layers,
+            Some(share) if share < 0.5 => layers.sprite_scaled(
+                &art.back,
+                center,
+                (BOARD_BACK_SCALE.0 * (1.0 - 2.0 * share), BOARD_BACK_SCALE.1),
+                1.0,
+            ),
+            Some(share) if share < 1.0 => {
+                layers.sprite_scaled(sprite, center, (2.0 * share - 1.0, 1.0), 1.0)
+            }
+            _ => layers.sprite(sprite, center, 1.0),
+        };
     }
     layers
 }
@@ -267,29 +438,93 @@ fn look(
     }
 }
 
+// The bets in front of the seats. Chips just put in slide from the seat;
+// when the street closes, the bets are swept into the pot.
+fn bets(
+    mut layers: Layers,
+    art: &Art,
+    table: &TableView,
+    motion: &Motion,
+    now: Instant,
+) -> Layers {
+    let sweep = motion.progress(Target::Sweep, now);
+    if let Some(share) = sweep
+        && share < 1.0
+    {
+        for (place, amount) in motion.street_bets() {
+            let pushed = motion.progress(Target::Bet(*place), now).unwrap_or(1.0);
+            let offset = if pushed < 1.0 {
+                from_seat(*place, pushed)
+            } else {
+                let (x, y) = spot(&BET_SPOTS, *place);
+                ((POT.0 - x) * share, (POT.1 - y) * share)
+            };
+            layers = bet(
+                layers,
+                art,
+                *place,
+                *amount,
+                offset,
+                pushed >= 1.0 && share <= 0.0,
+            );
+        }
+        return layers;
+    }
+    for (place, amount) in &table.bets {
+        let pushed = motion.progress(Target::Bet(*place), now).unwrap_or(1.0);
+        layers = bet(
+            layers,
+            art,
+            *place,
+            *amount,
+            from_seat(*place, pushed),
+            pushed >= 1.0,
+        );
+    }
+    layers
+}
+
+// How far chips pushed from the seat at `place` still are from its bet.
+fn from_seat(
+    place: Place,
+    share: f32,
+) -> (f32, f32) {
+    let (seat_x, seat_y) = spot(&PLACES, place);
+    let (x, y) = spot(&BET_SPOTS, place);
+    ((seat_x - x) * (1.0 - share), (seat_y - y) * (1.0 - share))
+}
+
 fn bet(
     layers: Layers,
     art: &Art,
     place: Place,
     amount: u32,
+    chip_offset: (f32, f32),
+    labelled: bool,
 ) -> Layers {
     let (x, y) = spot(&BET_SPOTS, place);
     let label = wording::chips(amount);
     let pill_width = 26.0 + 9.5 * f32::from(u8::try_from(label.len()).unwrap_or(u8::MAX));
     let left = x - (42.0 + 10.0 + pill_width) / 2.0;
-    let mut layers = layers.at(
-        left + 52.0,
-        y - 14.0,
-        container(ui::styled(label, 16.0, style::SEMIBOLD, style::WHITE))
-            .width(pill_width)
-            .height(28)
-            .center_x(Length::Fixed(pill_width))
-            .center_y(Length::Fixed(28.0))
-            .style(style::pill(14.0)),
-    );
+    let mut layers = layers;
+    if labelled {
+        layers = layers.at(
+            left + 52.0,
+            y - 14.0,
+            container(ui::styled(label, 16.0, style::SEMIBOLD, style::WHITE))
+                .width(pill_width)
+                .height(28)
+                .center_x(Length::Fixed(pill_width))
+                .center_y(Length::Fixed(28.0))
+                .style(style::pill(14.0)),
+        );
+    }
     if let Some(chip) = art.chip(BET_CHIP) {
         let height = chip.height - 2.0 * chip.margin;
-        layers = layers.sprite_corner(chip, (left, y + 17.0 - height));
+        layers = layers.sprite_corner(
+            chip,
+            (left + chip_offset.0, y + 17.0 - height + chip_offset.1),
+        );
     }
     layers
 }
@@ -379,24 +614,78 @@ pub fn seat_plate(
     )
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SeatContext {
+    // Where the cards are dealt from.
+    dealer: (f32, f32),
+    ring: RingLook,
+}
+
+// Where a hole card is drawn: on its way from the dealer to `rest` while it
+// is dealt, at `rest` once there. None while it is not dealt yet.
+fn card_pose(
+    rest: (f32, f32),
+    place: Place,
+    card: usize,
+    dealer: (f32, f32),
+    motion: &Motion,
+    now: Instant,
+) -> Option<(f32, f32)> {
+    let dealt = motion.progress(
+        Target::Deal {
+            place,
+            card,
+        },
+        now,
+    );
+    match dealt {
+        Some(share) if share <= 0.0 => None,
+        Some(share) => Some((lerp(dealer.0, rest.0, share), lerp(dealer.1, rest.1, share))),
+        None => Some(rest),
+    }
+}
+
 fn seat_view(
     mut layers: Layers,
     art: &Art,
     seat: &SeatView,
     best: Option<&[Card]>,
-    turn_share: Option<f32>,
+    context: SeatContext,
+    motion: &Motion,
+    now: Instant,
 ) -> Layers {
     let (x, y) = spot(&PLACES, seat.place);
     let (left, top) = (x - 120.0, y - 48.0);
-    let hero = seat.place.0 == 0;
+    let hero = seat.place.is_hero();
     let opacity = if seat.folded { 0.6 } else { 1.0 };
+    let back_rests = [(136.0, 4.0), (156.0, 10.0)]
+        .map(|(offset_x, offset_y)| (left + offset_x + 23.0, top + offset_y + 32.0));
+    let upper = y < 300.0;
+    let card_top = if upper { -6.0 } else { -36.0 };
+    let face_rests = [140.0, 176.0].map(|offset| (left + offset + 36.0, top + card_top + 50.0));
+    let reveal = motion.progress(Target::Reveal(seat.place), now);
 
     match seat.cards {
+        Some(cards) if hero => {
+            layers = hero_cards(
+                layers,
+                art,
+                (cards, seat.hand_name.clone()),
+                best,
+                ((x, y), opacity),
+                |rest, card| card_pose(rest, seat.place, card, context.dealer, motion, now),
+            );
+        }
+        // A bot's cards turn over: the backs narrow, then the faces widen.
+        Some(_) if reveal.is_some_and(|share| share < 0.5) => {
+            let share = reveal.unwrap_or(0.0);
+            for (back, rest) in art.backs.iter().zip(back_rests) {
+                layers = layers.sprite_scaled(back, rest, (1.0 - 2.0 * share, 1.0), 1.0);
+            }
+        }
         Some(cards) => {
-            let offsets = if hero { [178.0, 222.0] } else { [140.0, 176.0] };
-            let upper = !hero && y < 300.0;
-            let card_top = if upper { -6.0 } else { -36.0 };
-            for (index, (card, offset)) in cards.iter().zip(offsets).enumerate() {
+            let width = reveal.map_or(1.0, |share| (2.0 * share - 1.0).clamp(0.0, 1.0));
+            for (index, (card, rest)) in cards.iter().zip(face_rests).enumerate() {
                 let key = CardArt {
                     card: *card,
                     size: CardSize::Hand,
@@ -404,44 +693,45 @@ fn seat_view(
                     look: look(best, *card),
                 };
                 if let Some(sprite) = art.card(key) {
-                    layers = layers.sprite(
-                        sprite,
-                        (left + offset + 36.0, top + card_top + 50.0),
-                        opacity,
-                    );
+                    layers = layers.sprite_scaled(sprite, rest, (width, 1.0), opacity);
                 }
             }
             if let Some(name) = seat.hand_name.clone() {
-                let (label_x, label_y) = if hero {
-                    (236.0, 70.0)
-                } else if upper {
+                let (label_x, label_y) = if upper {
                     (120.0, 172.0)
                 } else {
                     (194.0, -62.0)
                 };
-                let pill = container(ui::styled(name, 14.0, style::SEMIBOLD, style::BRASS_LIGHT))
-                    .padding([4.0, 12.0])
-                    .style(style::pill(6.0));
-                layers = if hero {
-                    // Beside the player's avatar, growing to the right so a
-                    // long name never slides under it.
-                    layers.at(
-                        left + label_x - 90.0,
-                        top + label_y,
-                        container(pill).center_y(Length::Fixed(28.0)),
-                    )
-                } else {
-                    layers.centered((left + label_x, top + label_y + 13.0), 280.0, 28.0, pill)
-                };
+                layers = layers.centered(
+                    (left + label_x, top + label_y + 13.0),
+                    280.0,
+                    28.0,
+                    hand_pill(name),
+                );
             }
         }
         None if !seat.folded => {
-            for (back, (offset_x, offset_y)) in art.backs.iter().zip([(136.0, 4.0), (156.0, 10.0)])
-            {
-                layers = layers.sprite(back, (left + offset_x + 23.0, top + offset_y + 32.0), 1.0);
+            for (card, (back, rest)) in art.backs.iter().zip(back_rests).enumerate() {
+                if let Some(center) = card_pose(rest, seat.place, card, context.dealer, motion, now)
+                {
+                    layers = layers.sprite(back, center, 1.0);
+                }
             }
         }
-        None => {}
+        // Folding, the cards slide towards the middle and fade out.
+        None => {
+            if let Some(share) = motion.progress(Target::Fold(seat.place), now)
+                && share < 1.0
+            {
+                for (back, rest) in art.backs.iter().zip(back_rests) {
+                    let center = (
+                        lerp(rest.0, CENTER.0, share * 0.5),
+                        lerp(rest.1, CENTER.1, share * 0.5),
+                    );
+                    layers = layers.sprite(back, center, 1.0 - share);
+                }
+            }
+        }
     }
 
     let glow = if seat.winner {
@@ -465,8 +755,16 @@ fn seat_view(
         opacity,
     );
     if seat.acting {
-        let share = if hero { turn_share } else { None };
-        layers = layers.centered((x, y + 1.0), 108.0, 108.0, ring(share));
+        let look = if hero {
+            context.ring
+        } else {
+            RingLook {
+                share: None,
+                low: false,
+                ..context.ring
+            }
+        };
+        layers = layers.centered((x, y + 1.0), 108.0, 108.0, ring(look));
     }
     if let Some(badge) = seat.badge {
         layers = layers.centered(
@@ -474,7 +772,7 @@ fn seat_view(
             160.0,
             26.0,
             container(ui::styled(
-                wording::badge(badge).to_uppercase(),
+                wording::badge_with(badge, seat.badge_amount).to_uppercase(),
                 12.0,
                 style::BOLD,
                 badge_color(badge),
@@ -484,6 +782,43 @@ fn seat_view(
         );
     }
     layers
+}
+
+// The player's two cards, large and clear of the avatar, with the name of
+// their hand centred under them. `pose` places a card dealt to `rest`.
+fn hero_cards(
+    mut layers: Layers,
+    art: &Art,
+    (cards, hand_name): ([Card; 2], Option<String>),
+    best: Option<&[Card]>,
+    ((x, y), opacity): ((f32, f32), f32),
+    pose: impl Fn((f32, f32), usize) -> Option<(f32, f32)>,
+) -> Layers {
+    for (index, (card, offset)) in cards.iter().zip(HERO_CARD_OFFSETS).enumerate() {
+        let key = CardArt {
+            card: *card,
+            size: CardSize::Hero,
+            tilt: crate::paint::tilt_of(CardSize::Hero, index),
+            look: look(best, *card),
+        };
+        if let Some(sprite) = art.card(key)
+            && let Some(center) = pose((x + offset, y + HERO_CARD_RISE), index)
+        {
+            layers = layers.sprite(sprite, center, opacity);
+        }
+    }
+    let Some(name) = hand_name else {
+        return layers;
+    };
+    let middle = (HERO_CARD_OFFSETS[0] + HERO_CARD_OFFSETS[1]) / 2.0;
+    layers.centered((x + middle, y + 54.0), 240.0, 28.0, hand_pill(name))
+}
+
+fn hand_pill(name: String) -> Element<'static, Message> {
+    container(ui::styled(name, 14.0, style::SEMIBOLD, style::BRASS_LIGHT).wrapping(Wrapping::None))
+        .padding([4.0, 12.0])
+        .style(style::pill(6.0))
+        .into()
 }
 
 fn badge_color(badge: Badge) -> iced::Color {
@@ -497,11 +832,26 @@ fn badge_color(badge: Badge) -> iced::Color {
     }
 }
 
-// The acting seat's ring: the time left in gold when the turn is timed, a
-// full gold ring otherwise.
-fn ring(share: Option<f32>) -> Element<'static, Message> {
+// The acting seat's ring: the time left in gold when the turn is timed, red
+// and pulsing in its last seconds; a full ring that breathes otherwise, while
+// the seat thinks.
+#[derive(Debug, Clone, Copy)]
+struct RingLook {
+    share: Option<f32>,
+    low: bool,
+    elapsed: Duration,
+}
+
+fn ring(look: RingLook) -> Element<'static, Message> {
+    let wave = (look.elapsed.as_secs_f32() * std::f32::consts::TAU / RING_PERIOD_SECONDS).cos();
+    let color = match (look.share, look.low) {
+        (Some(_), true) => style::alpha(style::TIMER_LOW, 0.75 + 0.25 * wave),
+        (Some(_), false) => style::GOLD_TIMER,
+        (None, _) => style::alpha(style::GOLD_TIMER, 0.7 + 0.3 * wave),
+    };
     canvas::Canvas::new(Ring {
-        share: share.unwrap_or(1.0),
+        share: look.share.unwrap_or(1.0),
+        color,
     })
     .width(108)
     .height(108)
@@ -510,6 +860,7 @@ fn ring(share: Option<f32>) -> Element<'static, Message> {
 
 struct Ring {
     share: f32,
+    color: iced::Color,
 }
 
 impl canvas::Program<Message> for Ring {
@@ -544,9 +895,7 @@ impl canvas::Program<Message> for Ring {
         });
         frame.stroke(
             &arc,
-            Stroke::default()
-                .with_width(3.5)
-                .with_color(style::GOLD_TIMER),
+            Stroke::default().with_width(3.5).with_color(self.color),
         );
         vec![frame.into_geometry()]
     }
@@ -560,7 +909,7 @@ fn dock(state: &State) -> Element<'static, Message> {
             current_bet,
             raise,
         } => turn_dock(state, to_call, current_bet, raise),
-        DockKind::Waiting => headline(&table.dock.headline, &table.dock.summary),
+        DockKind::Waiting => headline_view(&table.dock.headline, &table.dock.summary),
         DockKind::Showdown {
             can_rebuy,
         } => {
@@ -583,7 +932,7 @@ fn dock(state: &State) -> Element<'static, Message> {
             .padding([10.0, 18.0])
             .style(style::well);
             let mut actions = row![
-                headline(&table.dock.headline, &table.dock.summary),
+                headline_view(&table.dock.headline, &table.dock.summary),
                 countdown
             ]
             .spacing(24)
@@ -613,7 +962,7 @@ fn dock(state: &State) -> Element<'static, Message> {
         DockKind::Over {
             can_rebuy,
         } => {
-            let mut actions = row![headline(&table.dock.headline, &table.dock.summary)]
+            let mut actions = row![headline_view(&table.dock.headline, &table.dock.summary)]
                 .spacing(24)
                 .align_y(Alignment::Center);
             if can_rebuy {
@@ -650,7 +999,7 @@ fn dock(state: &State) -> Element<'static, Message> {
         .into()
 }
 
-fn headline(
+fn headline_view(
     headline: &str,
     summary: &str,
 ) -> Element<'static, Message> {
@@ -701,7 +1050,11 @@ fn turn_dock(
         let bar = container(Space::new().width(Length::FillPortion(1)))
             .width(Length::Fixed(166.0 * share.clamp(0.0, 1.0)))
             .height(6)
-            .style(style::timer_bar);
+            .style(if state.turn_low {
+                style::timer_bar_low
+            } else {
+                style::timer_bar
+            });
         info = info.push(container(bar).width(166).height(6).style(style::well));
     }
     let raise: Element<'static, Message> = if can_raise {
@@ -753,14 +1106,7 @@ fn turn_dock(
         info,
         raise,
         row![
-            ui::action(
-                Tone::Red,
-                Size::Large,
-                wording::FOLD,
-                None,
-                Message::Act(Play::Fold)
-            )
-            .width(132),
+            fold_button(state, to_call),
             ui::action(
                 Tone::Felt,
                 Size::Large,
@@ -785,6 +1131,22 @@ fn turn_dock(
     .spacing(24)
     .align_y(Alignment::Center)
     .into()
+}
+
+// Folding is red; when checking is free it is dimmed and asks for a second
+// press.
+fn fold_button(
+    state: &State,
+    to_call: u32,
+) -> Element<'static, Message> {
+    let (tone, caption) = match (to_call, state.fold_armed) {
+        (0, false) => (Tone::Dark, wording::FOLD),
+        (0, true) => (Tone::Red, wording::FOLD_CONFIRM),
+        _ => (Tone::Red, wording::FOLD),
+    };
+    ui::action(tone, Size::Large, caption, None, Message::Act(Play::Fold))
+        .width(132)
+        .into()
 }
 
 fn pause(layers: Layers) -> Layers {

@@ -55,6 +55,8 @@ pub const WHITE: Color = rgb(0xf7f1e6);
 pub const ALERT: Color = rgb(0xf0b6a8);
 pub const DIM: Color = Color::from_rgba(18.0 / 255.0, 12.0 / 255.0, 8.0 / 255.0, 0.76);
 pub const GOLD_TIMER: Color = rgb(0xe3c27a);
+// The timer in its last seconds.
+pub const TIMER_LOW: Color = rgb(0xd65a48);
 
 pub const fn rgb(value: u32) -> Color {
     let [_, red, green, blue] = value.to_be_bytes();
@@ -261,6 +263,17 @@ pub fn dim(_theme: &Theme) -> container::Style {
 pub fn timer_bar(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(vertical(&[(0.0, rgb(0xe3c27a)), (1.0, rgb(0x9a7434))])),
+        border: Border {
+            radius: 3.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn timer_bar_low(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(vertical(&[(0.0, rgb(0xe8735f)), (1.0, rgb(0x9e3326))])),
         border: Border {
             radius: 3.0.into(),
             ..Border::default()
