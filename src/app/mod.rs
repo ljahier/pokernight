@@ -107,6 +107,7 @@ pub enum Play {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    // The window's size, from a resize or a check of it.
     Resized(Size),
     Escape,
     Tick(Instant),
@@ -176,18 +177,28 @@ impl App {
         self.scale
     }
 
-    // iced reports the new size in stage units at the scale it applies; back
-    // in screen points it gives the scale that fits the stage into the window.
+    // iced reports the size in stage units at the scale it applies; back in
+    // screen points it gives the scale that fits the stage into the window.
+    // While the window is dragged, iced can apply a new scale between
+    // measuring a size and handing it over, so after every change the size is
+    // checked again until the scale holds.
     fn resize(
         &mut self,
         size: Size,
-    ) {
+    ) -> Task<Message> {
         let applied = self.applied_scale.get();
         let width = size.width * applied;
         let height = size.height * applied;
-        self.scale = (width / STAGE_WIDTH)
+        let scale = (width / STAGE_WIDTH)
             .min(height / STAGE_HEIGHT)
             .max(MIN_SCALE);
+        if (scale - self.scale).abs() < 0.001 {
+            return Task::none();
+        }
+        self.scale = scale;
+        window::latest()
+            .and_then(window::size)
+            .map(Message::Resized)
     }
 
     fn phase(&self) -> Option<Phase> { self.game.as_ref().map(Game::phase) }
@@ -224,8 +235,9 @@ impl App {
         &mut self,
         message: Message,
     ) -> Task<Message> {
+        let mut tasks = Vec::new();
         match message {
-            Message::Resized(size) => self.resize(size),
+            Message::Resized(size) => tasks.push(self.resize(size)),
             Message::Tick(now) => self.tick(now),
             Message::Choose(choice) => self.choose(choice),
             Message::Start | Message::Replay => self.start(),
@@ -266,7 +278,8 @@ impl App {
             }
         }
         self.prepare_art();
-        self.ask_bot()
+        tasks.push(self.ask_bot());
+        Task::batch(tasks)
     }
 
     fn choose(
