@@ -87,34 +87,47 @@ message for each `code`, the `message` is for developers.
   Bayes' rule: each combination is weighted by the probability that the
   strategy plays that action with it. The human's actions update their range
   the same way, with the strategy computed for their spot.
-- **Solving.** At each decision, the current street is solved from public
-  information only, never from hidden cards, by external-sampling Monte-Carlo
-  CFR. Each iteration deals the contenders hands drawn from their ranges and
-  a runout. Hands are grouped into buckets by equity against the other ranges.
-  The search stops after 900 ms or a million iterations.
+- **Solving.** At each decision, the spot is solved from public information
+  only, never from hidden cards, by external-sampling Monte-Carlo CFR. The
+  tree plays the hand out to the river: the betting of the streets to come is
+  part of the game being solved, and each iteration deals the contenders hands
+  drawn from their ranges and a sampled runout. The tree goes as deep as its
+  node limit allows: at a hundred big blinds, to the river heads-up and
+  three-handed from preflop, and up to four players from the flop; a street
+  or more less in bigger pots. The search stops after 1.2 s or two million
+  iterations.
+- **Buckets.** On each street, hands are grouped into 40 buckets by equity
+  against the other ranges on the board known then. Runouts are sampled as a
+  tree: from the flop, twelve turn cards with four river cards each; preflop,
+  sixteen flops with two turn cards and two river cards each. A hand's bucket
+  on a street is its equity over the runouts that share that street's board;
+  on the river, it is exact.
 - **Abstraction.** Bets of a third and three quarters of the pot, raises to
-  half and one pot, and all-in. Multiway pots use three quarters of the pot to
-  open and one pot to re-raise. Before the river, all-in is offered only when
-  the effective stack is at most two and a half pots: the tree ends with the
-  street, so a deep all-in would otherwise look like the only way to win more
-  than one bet, and the bots shoved far too often. Raises are capped per
-  street. Off-tree sizes chosen by the human are mapped with
-  pseudo-harmonic action translation.
+  half and one pot, and all-in; multiway pots use three quarters of the pot to
+  open and one pot to re-raise. On the streets after the current one, three
+  quarters of the pot and all-in, with fewer raises. Amounts are rounded to
+  the big blind. When the tree stops before the river, all-in is offered only
+  when the effective stack is at most two and a half pots: a tree that ends
+  early would see a deep all-in as the only way to win more than one bet.
+  Off-tree sizes chosen by the human are mapped with pseudo-harmonic action
+  translation.
 - **Playing.** The bot draws its action at random with the strategy's
   probabilities for its hand. The coach shows the human the strategy for their
   hand and its most probable action.
 
 ### Limits
 
-- Only the current street is searched. When betting closes before the river,
-  the leaf is valued as a showdown on random runouts, so later streets'
-  betting is ignored.
+- In pots of four players or more preflop, and of five or more on the flop,
+  the tree stops before the river: its leaves are valued as a showdown on
+  random runouts, so the betting that would follow is ignored there.
 - CFR only guarantees convergence to an equilibrium in two-player zero-sum
   games. With three players or more, the strategy is a sound heuristic, as in
   Pluribus, but has no guarantee.
-- Each street is re-solved without safe subgame solving, and the time budget
+- Each spot is re-solved without safe subgame solving, and the time budget
   limits convergence. Strategies are approximate, so a probability under 2% is
-  treated as zero.
+  treated as zero. On a heads-up turn, the exploitability of the abstract
+  strategy falls from about 18 big blinds a hand after 50 iterations to about
+  1 after 200 000, what a bot reaches on a heads-up flop in its time budget.
 
 ## Checks
 
@@ -136,4 +149,7 @@ Measurements live in `benches/`, not in the tests:
 cargo bench --bench solver
 # How often the bots give up to constant pot-share bets with any two cards.
 cargo bench --bench steals
+# How the bots fare against a player who always calls, always bets the pot or
+# always goes all-in, and how often they go all-in on each street.
+cargo bench --bench shoves
 ```

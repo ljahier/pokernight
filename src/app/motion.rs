@@ -160,7 +160,11 @@ impl Motion {
         Self {
             started: Some(now),
             tweens: timeline.tweens,
-            pot_from: from.map_or(to.pot, |from| from.pot),
+            // A new hand's pot starts empty and fills with the blinds.
+            pot_from: match from {
+                Some(from) if !new_hand => from.pot,
+                _ => 0,
+            },
             stacks_from: from.map_or_else(Vec::new, |from| {
                 from.seats
                     .iter()
@@ -234,16 +238,19 @@ impl Motion {
 
     pub fn street_bets(&self) -> &[(Place, u32)] { &self.street_bets }
 
-    // The pot shown: what it was until the bets are swept in.
+    // The pot shown: it counts the chips in as they reach the bets.
     pub fn pot(
         &self,
         to: u32,
         now: Instant,
     ) -> u32 {
-        match self.progress(Target::Sweep, now) {
-            Some(share) => lerp_amount(self.pot_from, to, share),
-            None => to,
-        }
+        let pushed = self
+            .tweens
+            .iter()
+            .filter(|tween| matches!(tween.target, Target::Bet(_)))
+            .filter_map(|tween| self.progress(tween.target, now))
+            .reduce(f32::min);
+        lerp_amount(self.pot_from, to, pushed.unwrap_or(1.0))
     }
 
     // The stack shown at `place`: it drops as the chips go out, and grows as

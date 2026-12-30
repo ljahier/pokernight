@@ -13,19 +13,28 @@ use crate::solver::range::{
     COMBO_COUNT,
     Range,
 };
+use crate::solver::tree::STREET_COUNT;
 
 pub(super) const BUCKET_COUNT: usize = 40;
 const BOARD_SIZE: usize = 5;
-// Runouts sampled when more than one board card is missing.
-const RUNOUT_COUNT: usize = 48;
+// The runouts are sampled as a tree, so that a hand's strength on a street is
+// an average over the cards that follow: from the flop, twelve turn cards with
+// four river cards each; preflop, sixteen flops with two turn cards and two
+// river cards each.
+const FLOP_FAN_OUT: [usize; 2] = [12, 4];
+const PREFLOP_FAN_OUT: [usize; 3] = [16, 2, 2];
+// The board's length on each street, from preflop to the river.
+const BOARD_LENGTHS: [usize; 4] = [0, 3, 4, 5];
 const CARD_DRAW_ATTEMPT_MAX: u32 = 1_000;
 const BOARD_ATTEMPT_MAX: u32 = 8;
 const DEAL_ATTEMPT_MAX: u32 = 32;
 
-// One sampled deal of a solver iteration, indexed by seat.
+// One sampled deal of a solver iteration, indexed by seat: each hand's
+// bucket on every street of the tree, from the current one, and its strength
+// on the full board.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Deal {
-    pub buckets: [usize; SEAT_COUNT_MAX],
+    pub buckets: [[usize; STREET_COUNT]; SEAT_COUNT_MAX],
     pub strengths: [u32; SEAT_COUNT_MAX],
 }
 
@@ -43,6 +52,11 @@ pub(super) struct Abstraction {
     cumulative_weights: Vec<f64>,
     // seat * COMBO_COUNT + combo.
     buckets: Vec<u8>,
+    // The buckets on the streets after the current one, on each board:
+    // ((street - 1) * board_count + board) * seat_count + seat) * COMBO_COUNT
+    // + combo.
+    later_buckets: Vec<u8>,
+    seat_count: usize,
 }
 
 impl Abstraction {
@@ -143,21 +157,72 @@ impl Abstraction {
         let seat_count = ranges.len();
         let mut buckets = vec![0_u8; seat_count.saturating_mul(COMBO_COUNT)];
         for (position, seat) in contenders.iter().enumerate() {
-            let mut opponent_weights = vec![0.0; COMBO_COUNT];
-            for (_, weights) in normalized
-                .iter()
-                .enumerate()
-                .filter(|(other, _)| *other != position)
-            {
-                for (sum, weight) in opponent_weights.iter_mut().zip(weights) {
-                    *sum += weight;
-                }
-            }
+            let opponent_weights = opponents_of(&normalized, position);
             let equities = equities_against(&opponent_weights, &sorted_combos, &strengths);
             let own = normalized.get(position).ok_or(Error::InvalidRanges)?;
             let start = seat.saturating_mul(COMBO_COUNT);
             if let Some(seat_buckets) = buckets.get_mut(start..start.saturating_add(COMBO_COUNT)) {
                 assign_buckets(&equities, own, known_mask, seat_buckets);
+            }
+        }
+
+        // On each later street, a hand is bucketed by its equity on the
+        // board known then: the runouts sharing that board are consecutive,
+        // and their mean is what the hand can expect from the cards to come.
+        let root_street = BOARD_LENGTHS
+            .iter()
+            .position(|length| *length == known.len())
+            .ok_or(Error::InvalidBoard {
+                card_count: known.len(),
+            })?;
+        let later_street_count = BOARD_LENGTHS
+            .len()
+            .saturating_sub(root_street.saturating_add(1));
+        let seat_block = seat_count.saturating_mul(COMBO_COUNT);
+        let mut later_buckets = vec![
+            0_u8;
+            later_street_count
+                .saturating_mul(board_count)
+                .saturating_mul(seat_block)
+        ];
+        for later in 1..=later_street_count {
+            let visible = BOARD_LENGTHS
+                .get(root_street.saturating_add(later))
+                .copied()
+                .unwrap_or(BOARD_SIZE);
+            let mut first = 0_usize;
+            for group in boards.chunk_by(|left, right| left.get(..visible) == right.get(..visible))
+            {
+                let end = first.saturating_add(group.len());
+                let group_combos = sorted_combos.get(first..end).unwrap_or_default();
+                let group_strengths = strengths
+                    .get(first.saturating_mul(COMBO_COUNT)..end.saturating_mul(COMBO_COUNT))
+                    .unwrap_or_default();
+                let visible_mask = group.first().map_or(known_mask, |board| {
+                    cards_mask(board.get(..visible).unwrap_or_default())
+                });
+                for (position, seat) in contenders.iter().enumerate() {
+                    let opponent_weights = opponents_of(&normalized, position);
+                    let equities =
+                        equities_against(&opponent_weights, group_combos, group_strengths);
+                    let own = normalized.get(position).ok_or(Error::InvalidRanges)?;
+                    let mut seat_buckets = vec![0_u8; COMBO_COUNT];
+                    assign_buckets(&equities, own, visible_mask, &mut seat_buckets);
+                    for board in first..end {
+                        let start = later
+                            .saturating_sub(1)
+                            .saturating_mul(board_count)
+                            .saturating_add(board)
+                            .saturating_mul(seat_block)
+                            .saturating_add(seat.saturating_mul(COMBO_COUNT));
+                        if let Some(slots) =
+                            later_buckets.get_mut(start..start.saturating_add(COMBO_COUNT))
+                        {
+                            slots.copy_from_slice(&seat_buckets);
+                        }
+                    }
+                }
+                first = end;
             }
         }
 
@@ -168,7 +233,30 @@ impl Abstraction {
             strengths,
             cumulative_weights,
             buckets,
+            later_buckets,
+            seat_count,
         })
+    }
+
+    // The bucket of `combo` for `seat` on board `board`, `street` streets
+    // after the current one.
+    fn later_bucket(
+        &self,
+        street: usize,
+        board: usize,
+        seat: usize,
+        combo: usize,
+    ) -> usize {
+        street
+            .checked_sub(1)
+            .and_then(|later| later.checked_mul(self.board_count))
+            .and_then(|start| start.checked_add(board))
+            .and_then(|start| start.checked_mul(self.seat_count))
+            .and_then(|start| start.checked_add(seat))
+            .and_then(|start| start.checked_mul(COMBO_COUNT))
+            .and_then(|start| start.checked_add(combo))
+            .and_then(|index| self.later_buckets.get(index))
+            .map_or(0, |bucket| usize::from(*bucket))
     }
 
     pub(super) fn bucket(
@@ -212,7 +300,13 @@ impl Abstraction {
                         *slot = strength;
                     }
                     if let Some(slot) = deal.buckets.get_mut(*seat) {
-                        *slot = self.bucket(*seat, combo);
+                        for (street, bucket) in slot.iter_mut().enumerate() {
+                            *bucket = if street == 0 {
+                                self.bucket(*seat, combo)
+                            } else {
+                                self.later_bucket(street, board, *seat, combo)
+                            };
+                        }
                     }
                 }
                 return Some(deal);
@@ -244,6 +338,24 @@ impl Abstraction {
     }
 }
 
+// The summed range weights of every contender but the one at `position`.
+fn opponents_of(
+    normalized: &[Vec<f64>],
+    position: usize,
+) -> Vec<f64> {
+    let mut opponent_weights = vec![0.0; COMBO_COUNT];
+    for (_, weights) in normalized
+        .iter()
+        .enumerate()
+        .filter(|(other, _)| *other != position)
+    {
+        for (sum, weight) in opponent_weights.iter_mut().zip(weights) {
+            *sum += weight;
+        }
+    }
+    opponent_weights
+}
+
 fn cards_mask(cards: &[usize]) -> u64 {
     cards
         .iter()
@@ -251,7 +363,9 @@ fn cards_mask(cards: &[usize]) -> u64 {
 }
 
 // The known board completed: itself on the river, every river card on the
-// turn, sampled runouts otherwise.
+// turn, turn cards with a few rivers each on the flop, flops with a few
+// turns and rivers each preflop. Runouts sharing a street's board are
+// consecutive.
 fn sample_boards<R: Rng + ?Sized>(
     known: &[usize],
     rng: &mut R,
@@ -281,21 +395,53 @@ fn sample_boards<R: Rng + ?Sized>(
                 board
             })
             .collect()),
-        _ => (0..RUNOUT_COUNT)
-            .map(|_| {
-                let mut board = base;
-                let mut mask = known_mask;
-                for slot in board.iter_mut().skip(known.len()) {
-                    let card = draw_card(mask, rng).ok_or(Error::InvalidBoard {
-                        card_count: known.len(),
-                    })?;
-                    mask |= range::card_mask(card);
+        2 => fan_out(base, known.len(), known_mask, &FLOP_FAN_OUT, rng),
+        _ => fan_out(base, known.len(), known_mask, &PREFLOP_FAN_OUT, rng),
+    }
+}
+
+// Completes `base`, whose first `filled` cards are known, street by street:
+// each partial board gets `counts[street]` distinct draws of that street's
+// cards, so the runouts sharing a street's board are consecutive.
+fn fan_out<R: Rng + ?Sized>(
+    base: [usize; BOARD_SIZE],
+    filled: usize,
+    known_mask: u64,
+    counts: &[usize],
+    rng: &mut R,
+) -> Result<Vec<[usize; BOARD_SIZE]>, Error> {
+    let invalid = Error::InvalidBoard {
+        card_count: filled,
+    };
+    let mut boards = vec![(base, known_mask)];
+    let mut length = filled;
+    for count in counts {
+        let next_length = BOARD_LENGTHS
+            .iter()
+            .copied()
+            .find(|street| *street > length)
+            .ok_or_else(|| invalid.clone())?;
+        let mut next = Vec::with_capacity(boards.len().saturating_mul(*count));
+        for (board, mask) in &boards {
+            // Distinct draws for one partial board: no card of one draw is in
+            // another, so each turn or river card appears once.
+            let mut drawn_mask = *mask;
+            for _ in 0..*count {
+                let mut child = *board;
+                let mut child_mask = *mask;
+                for slot in child.iter_mut().take(next_length).skip(length) {
+                    let card = draw_card(drawn_mask, rng).ok_or_else(|| invalid.clone())?;
+                    drawn_mask |= range::card_mask(card);
+                    child_mask |= range::card_mask(card);
                     *slot = card;
                 }
-                Ok(board)
-            })
-            .collect(),
+                next.push((child, child_mask));
+            }
+        }
+        boards = next;
+        length = next_length;
     }
+    Ok(boards.into_iter().map(|(board, _)| board).collect())
 }
 
 pub(super) fn draw_card<R: Rng + ?Sized>(

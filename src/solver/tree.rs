@@ -16,11 +16,19 @@ pub(super) const ACTION_COUNT_MAX: usize = 5;
 pub(super) const NODE_COUNT_MAX: usize = 50_000;
 const RAISE_COUNT_MAX_HEADS_UP: u32 = 3;
 const RAISE_COUNT_MAX_MULTIWAY: u32 = 2;
+// The streets after the current one are played out in the tree with fewer
+// choices, so that it stays small: one bet size plus all-in, and fewer
+// raises.
+const LATER_RAISE_COUNT_MAX_HEADS_UP: u32 = 2;
+const LATER_RAISE_COUNT_MAX_MULTIWAY: u32 = 1;
+const LATER_FRACTION: (u64, u64) = (3, 4);
 const CONTENDER_COUNT_THREE_WAY: usize = 3;
-// Before the river, all-in is offered only when the effective stack is at
-// most this many pots: the tree stops at the end of the street, so deeper
+// When the tree stops before the river, as in pots of many players, all-in
+// is offered only when the effective stack is at most this many pots: deeper
 // all-ins would look like the only way to win more than one bet.
 const ALL_IN_STACK_TO_POT_MAX: (u64, u64) = (5, 2);
+// How many streets a tree can span: the current one and up to three more.
+pub(super) const STREET_COUNT: usize = 4;
 
 // A pot layer of a showdown, in big blinds, that only the seats of the
 // `eligible` bit mask can win.
@@ -33,6 +41,8 @@ pub(super) struct Layer {
 #[derive(Debug, Clone)]
 pub(super) struct Decision {
     pub seat: usize,
+    // How many streets after the current one this decision is played on.
+    pub street: usize,
     pub actions: Vec<Action>,
     pub children: Vec<usize>,
     // Offset of the node's first action among all the decision actions of
@@ -84,26 +94,47 @@ pub(super) fn build(table: &Table) -> Result<Tree, Error> {
     for (contribution, seat) in contributions.iter_mut().zip(table.seats()) {
         *contribution = seat.hand_contribution();
     }
-    let mut builder = Builder {
-        tree: Tree {
-            nodes: Vec::new(),
-            layers: Vec::new(),
-            slot_count: 0,
-            acting_seats: 0,
-        },
-        big_blind: table.blinds().big(),
-    };
-    builder.decision(table, contributions, 0)?;
-    Ok(builder.tree)
+    let root_street = table.street().ok_or(Error::NoDecision)?;
+    // The deepest tree within the node limit: to the river when it fits, a
+    // street less otherwise, as in pots of many players. Trees are built from
+    // the shallowest, which is cheap, until one is too large.
+    let deepest = street_index(Street::River).saturating_sub(street_index(root_street));
+    let mut fitting = None;
+    for depth in 0..=deepest {
+        let mut builder = Builder {
+            tree: Tree {
+                nodes: Vec::new(),
+                layers: Vec::new(),
+                slot_count: 0,
+                acting_seats: 0,
+            },
+            big_blind: table.blinds().big(),
+            root_street,
+            last_street: street_index(root_street).saturating_add(depth),
+        };
+        match builder.decision(table, contributions, 0) {
+            Ok(_) => fitting = Some(builder.tree),
+            Err(Error::TreeTooLarge {
+                ..
+            }) => break,
+            Err(error) => return Err(error),
+        }
+    }
+    fitting.ok_or(Error::TreeTooLarge {
+        node_count_max: NODE_COUNT_MAX,
+    })
 }
 
 // The abstract actions of a decision, each legal in the engine, sorted as
-// fold, check or call, then raises by increasing amount.
+// fold, check or call, then raises by increasing amount. `later` marks a
+// street after the current one.
 pub(super) fn abstract_actions(
     table: &Table,
     legal: &LegalActions,
     pot: Chips,
     raise_count: u32,
+    later: bool,
+    reaches_river: bool,
 ) -> Vec<Action> {
     let contender_count = table
         .seats()
@@ -117,22 +148,27 @@ pub(super) fn abstract_actions(
         actions.push(Action::Fold);
         actions.push(Action::Call);
     }
-    let raise_count_max = if contender_count <= 2 {
-        RAISE_COUNT_MAX_HEADS_UP
-    } else {
-        RAISE_COUNT_MAX_MULTIWAY
+    let raise_count_max = match (later, contender_count <= 2) {
+        (false, true) => RAISE_COUNT_MAX_HEADS_UP,
+        (false, false) => RAISE_COUNT_MAX_MULTIWAY,
+        (true, true) => LATER_RAISE_COUNT_MAX_HEADS_UP,
+        (true, false) => LATER_RAISE_COUNT_MAX_MULTIWAY,
     };
     let Some(range) = legal.raise.filter(|_| raise_count < raise_count_max) else {
         return actions;
     };
     let all_in_threshold = range.max_to.scaled(85, 100);
     let base = pot.saturating_add(legal.call_amount);
-    let allows_all_in = table.street() == Some(Street::River)
+    // A tree that plays the hand out values a deep all-in against the
+    // betting that follows, so it can always be offered. A tree that stops
+    // earlier would see it as the only way to win more than one bet.
+    let allows_all_in = reaches_river
         || effective_stack(table, legal)
             <= base.scaled(ALL_IN_STACK_TO_POT_MAX.0, ALL_IN_STACK_TO_POT_MAX.1);
     // Pot fractions as numerator and denominator: two sizes heads-up, one
     // size with more players, which keeps six-handed trees small.
     let fractions: &[(u64, u64)] = match contender_count {
+        _ if later => &[LATER_FRACTION],
         0..=2 if legal.can_check() => &[(33, 100), (3, 4)],
         0..=2 => &[(1, 2), (1, 1)],
         CONTENDER_COUNT_THREE_WAY => &[(3, 4)],
@@ -143,9 +179,11 @@ pub(super) fn abstract_actions(
     let mut sizes: Vec<Chips> = fractions
         .iter()
         .map(|(numerator, denominator)| {
+            // Round amounts, as a player would bet them.
             let to = table
                 .current_bet()
                 .saturating_add(base.scaled(*numerator, *denominator))
+                .rounded_to(table.blinds().big())
                 .clamp(range.min_to, range.max_to);
             if to >= all_in_threshold {
                 range.max_to
@@ -184,9 +222,22 @@ fn effective_stack(
     own.min(deepest_opponent)
 }
 
+fn street_index(street: Street) -> usize {
+    match street {
+        Street::Preflop => 0,
+        Street::Flop => 1,
+        Street::Turn => 2,
+        Street::River => 3,
+    }
+}
+
 struct Builder {
     tree: Tree,
     big_blind: Chips,
+    // The street of the decision the tree is built for.
+    root_street: Street,
+    // The index of the last street the tree plays.
+    last_street: usize,
 }
 
 impl Builder {
@@ -201,10 +252,21 @@ impl Builder {
         let actor = table.seat(legal.seat)?;
         let street_bet = actor.street_bet();
         let pot: Chips = contributions.iter().copied().sum();
-        let actions = abstract_actions(table, &legal, pot, raise_count);
+        let street = table.street().map_or(0, |street| {
+            street_index(street).saturating_sub(street_index(self.root_street))
+        });
+        let actions = abstract_actions(
+            table,
+            &legal,
+            pot,
+            raise_count,
+            street > 0,
+            self.last_street == street_index(Street::River),
+        );
 
         let id = self.push(Node::Decision(Decision {
             seat,
+            street,
             actions: Vec::new(),
             children: Vec::new(),
             slot: self.tree.slot_count,
@@ -227,16 +289,27 @@ impl Builder {
                 *contribution = contribution.saturating_add(added);
             }
             let events = next.apply(legal.seat, *action)?;
-            let ends_street = events.iter().any(|event| {
+            let ends_hand = events.iter().any(|event| {
                 matches!(
                     event,
-                    Event::StreetDealt { .. }
-                        | Event::ShowedDown { .. }
-                        | Event::PotWon { .. }
-                        | Event::HandEnded
+                    Event::ShowedDown { .. } | Event::PotWon { .. } | Event::HandEnded
                 )
             });
-            let child = if ends_street || next.legal_actions().is_none() {
+            let ends_street = events
+                .iter()
+                .any(|event| matches!(event, Event::StreetDealt { .. }));
+            // The board the engine deals is never read: each iteration
+            // brings its own sampled runout, so only the betting goes on.
+            let plays_on = ends_street
+                && !ends_hand
+                && next
+                    .street()
+                    .is_some_and(|street| street_index(street) <= self.last_street);
+            let child = if ends_hand || next.legal_actions().is_none() {
+                self.terminal(&next, &next_contributions)?
+            } else if plays_on {
+                self.decision(&next, next_contributions, 0)?
+            } else if ends_street {
                 self.terminal(&next, &next_contributions)?
             } else {
                 let next_raise_count = if matches!(action, Action::Raise { .. }) {

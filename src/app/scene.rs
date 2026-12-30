@@ -281,7 +281,6 @@ pub fn table_view(game: &Game) -> TableView {
         })
         .collect();
 
-    let street_bets: Chips = table.seats().iter().map(|seat| seat.street_bet()).sum();
     let bets = table
         .seats()
         .iter()
@@ -295,11 +294,8 @@ pub fn table_view(game: &Game) -> TableView {
         })
         .collect();
     let won_total: Chips = outcome.wins.iter().map(|win| win.amount).sum();
-    let pot = if hand_over {
-        won_total
-    } else {
-        table.pot().saturating_sub(street_bets)
-    };
+    // Everything put in so far, the bets of the current street included.
+    let pot = if hand_over { won_total } else { table.pot() };
 
     let mut markers = Vec::new();
     if let Some(dealer) = table.dealer() {

@@ -51,6 +51,23 @@ impl Chips {
         Self(u64::try_from(scaled).unwrap_or(u64::MAX))
     }
 
+    // The nearest multiple of `unit`, halves rounded up; the amount itself
+    // when `unit` is zero.
+    pub fn rounded_to(
+        self,
+        unit: Self,
+    ) -> Self {
+        let Some(remainder) = self.0.checked_rem(unit.0) else {
+            return self;
+        };
+        let down = self.0.saturating_sub(remainder);
+        if remainder.saturating_mul(2) >= unit.0 {
+            Self(down.saturating_add(unit.0))
+        } else {
+            Self(down)
+        }
+    }
+
     // The amount as a fraction of `whole`, or zero when `whole` is empty.
     #[expect(
         clippy::as_conversions,
@@ -112,6 +129,15 @@ mod tests {
         assert_eq!(Chips::new(100).scaled(3, 4), Chips::new(75));
         assert_eq!(Chips::new(10).scaled(1, 3), Chips::new(3));
         assert_eq!(Chips::new(10).scaled(1, 0), Chips::ZERO);
+    }
+
+    #[test]
+    fn rounded_to_goes_to_the_nearest_multiple() {
+        assert_eq!(Chips::new(28).rounded_to(Chips::new(10)), Chips::new(30));
+        assert_eq!(Chips::new(24).rounded_to(Chips::new(10)), Chips::new(20));
+        assert_eq!(Chips::new(25).rounded_to(Chips::new(10)), Chips::new(30));
+        assert_eq!(Chips::new(40).rounded_to(Chips::new(10)), Chips::new(40));
+        assert_eq!(Chips::new(28).rounded_to(Chips::ZERO), Chips::new(28));
     }
 
     #[test]

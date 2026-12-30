@@ -127,7 +127,12 @@ impl<'a> Mccfr<'a> {
             Node::Decision(decision) => decision,
         };
 
-        let bucket = deal.buckets.get(decision.seat).copied().unwrap_or_default();
+        let bucket = deal
+            .buckets
+            .get(decision.seat)
+            .and_then(|streets| streets.get(decision.street))
+            .copied()
+            .unwrap_or_default();
         let block = block_range(decision, bucket);
         let mut strategy = [0.0; ACTION_COUNT_MAX];
         regret_matching(
@@ -210,7 +215,7 @@ fn sample_index<R: Rng + ?Sized>(
 }
 
 // The traverser's share of every pot layer they can win.
-fn showdown_winnings(
+pub(super) fn showdown_winnings(
     layers: &[Layer],
     traverser: usize,
     deal: &Deal,

@@ -1,5 +1,6 @@
-// How fast the solver runs a fixed number of iterations on two spots: a
-// six-handed preflop, the largest tree a bot faces, and a heads-up river.
+// How fast the solver runs a fixed number of iterations on a few spots: a
+// six-handed preflop, flops played out to the river heads-up and four-handed,
+// and a heads-up river.
 // Run with `cargo bench --bench solver`.
 
 use std::error::Error;
@@ -51,6 +52,22 @@ fn six_max_preflop() -> Result<Table, Box<dyn Error>> {
     Ok(table)
 }
 
+// The flop after every seat called the big blind.
+fn flop(seat_count: usize) -> Result<Table, Box<dyn Error>> {
+    let mut table = table(&vec![1_000; seat_count])?;
+    table.start_hand(Deck::shuffled(&mut StdRng::seed_from_u64(31)))?;
+    while table.board().is_empty() {
+        let legal = table.legal_actions().ok_or("someone acts")?;
+        let action = if legal.can_check() {
+            Action::Check
+        } else {
+            Action::Call
+        };
+        table.apply(legal.seat, action)?;
+    }
+    Ok(table)
+}
+
 // Pocket aces against 5-4 offsuit, checked down to the river.
 fn heads_up_river() -> Result<Table, Box<dyn Error>> {
     let mut table = table(&[1_000, 1_000])?;
@@ -70,6 +87,8 @@ fn heads_up_river() -> Result<Table, Box<dyn Error>> {
 fn main() -> Result<(), Box<dyn Error>> {
     let spots = [
         ("6-max preflop", six_max_preflop()?),
+        ("heads-up flop", flop(2)?),
+        ("4-handed flop", flop(4)?),
         ("heads-up river", heads_up_river()?),
     ];
     let mut criterion = Criterion::default().configure_from_args();

@@ -411,6 +411,14 @@ mod tests {
         SeedableRng,
     };
 
+    use super::abstraction::{
+        Abstraction,
+        Deal,
+    };
+    use super::mccfr::{
+        self,
+        Mccfr,
+    };
     use super::{
         Action,
         Budget,
@@ -619,21 +627,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn six_handed_preflop_tree_stays_bounded() {
-        let mut table = table(&[10_000; 6]);
-        table
-            .start_hand(Deck::shuffled(&mut StdRng::seed_from_u64(2)))
-            .expect("hand starts");
-        let tree = tree::build(&table).expect("tree builds");
-        assert!(tree.nodes.len() < 20_000, "{} nodes", tree.nodes.len());
+    // The streets a tree has decisions on.
+    fn tree_streets(tree: &tree::Tree) -> HashSet<usize> {
+        tree.nodes
+            .iter()
+            .filter_map(|node| match node {
+                tree::Node::Decision(decision) => Some(decision.street),
+                _ => None,
+            })
+            .collect()
+    }
 
-        let mut heads_up = self::table(&[10_000; 2]);
-        heads_up
-            .start_hand(Deck::shuffled(&mut StdRng::seed_from_u64(3)))
-            .expect("hand starts");
-        let tree = tree::build(&heads_up).expect("tree builds");
-        assert!(tree.nodes.len() < 2_000, "{} nodes", tree.nodes.len());
+    // Preflop trees stay within the node limit and go as deep as they fit:
+    // at a hundred big blinds, heads-up and three-handed to the river,
+    // six-handed less deep.
+    #[test]
+    fn preflop_trees_go_as_deep_as_the_node_limit_allows() {
+        let preflop = |seat_count: usize| {
+            let mut table = table(&vec![1_000; seat_count]);
+            table
+                .start_hand(Deck::shuffled(&mut StdRng::seed_from_u64(2)))
+                .expect("hand starts");
+            let tree = tree::build(&table).expect("tree builds");
+            assert!(tree.nodes.len() < tree::NODE_COUNT_MAX);
+            tree_streets(&tree)
+        };
+        for seat_count in [2, 3] {
+            assert_eq!(preflop(seat_count), HashSet::from([0, 1, 2, 3]));
+        }
+        assert!(!preflop(6).contains(&3));
     }
 
     #[test]
@@ -695,6 +717,14 @@ mod tests {
                 raises.windows(2).all(|pair| pair[0] < pair[1]),
                 "{raises:?}"
             );
+            // Raises go to round amounts, unless the limits of the raise
+            // leave no round amount.
+            let range = legal.raise;
+            for to in &raises {
+                let is_round = to.amount() % 10 == 0;
+                let limit = range.is_some_and(|range| *to == range.min_to || *to == range.max_to);
+                assert!(is_round || limit, "round {round}: raise to {to}");
+            }
             for index in (0..COMBO_COUNT).step_by(97) {
                 let strategy = solution.strategy(combo(index).expect("valid index"));
                 assert_eq!(strategy.len(), solution.actions().len());
@@ -818,44 +848,241 @@ mod tests {
         })
     }
 
-    // The tree ends with the street, so a deep all-in before the river would
-    // look like the only way to win more than one bet: it is offered only at a
-    // low stack-to-pot ratio, and always on the river where nothing follows.
+    // A tree that plays the hand out weighs a deep all-in against the betting
+    // that follows, so it always offers it. A tree that stops earlier, as
+    // six-handed preflop, offers it only at a low stack-to-pot ratio.
     #[test]
-    fn all_in_is_offered_only_on_the_river_or_at_low_stack_to_pot() {
+    fn all_in_is_offered_deep_only_when_the_tree_reaches_the_river() {
         let mut rng = StdRng::seed_from_u64(5);
         let ranges = vec![Range::uniform(); 2];
+        let solve_offers_all_in = |table: &Table, rng: &mut StdRng| {
+            let legal = table.legal_actions().expect("someone acts");
+            let max_to = legal.raise.expect("a bet is possible").max_to;
+            let solution = solve(table, &ranges, budget(200), rng).expect("solvable");
+            offers_all_in(&solution, max_to)
+        };
 
         let mut flop = table(&[1000, 1000]);
         flop.start_hand(Deck::shuffled(&mut rng))
             .expect("hand starts");
         act(&mut flop, 0, Action::Call);
         act(&mut flop, 1, Action::Check);
-        let legal = flop.legal_actions().expect("someone acts");
-        let max_to = legal.raise.expect("a bet is possible").max_to;
-        let solution = super::solve(&flop, &ranges, budget(200), &mut rng).expect("solvable");
+        assert!(solve_offers_all_in(&flop, &mut rng));
+
+        assert!(solve_offers_all_in(&heads_up_river("Ah Kh"), &mut rng));
+
+        let mut heads_up = table(&[1000, 1000]);
+        heads_up
+            .start_hand(Deck::shuffled(&mut rng))
+            .expect("hand starts");
+        assert!(solve_offers_all_in(&heads_up, &mut rng));
+
+        let six_ranges = vec![Range::uniform(); 6];
+        let mut six_handed = table(&[1000; 6]);
+        six_handed
+            .start_hand(Deck::shuffled(&mut rng))
+            .expect("hand starts");
+        let legal = six_handed.legal_actions().expect("someone acts");
+        let max_to = legal.raise.expect("a raise is possible").max_to;
+        let solution = solve(&six_handed, &six_ranges, budget(50), &mut rng).expect("solvable");
         assert!(
             !offers_all_in(&solution, max_to),
             "{:?}",
             solution.actions()
         );
 
-        let river = heads_up_river("Ah Kh");
-        let legal = river.legal_actions().expect("someone acts");
-        let max_to = legal.raise.expect("a bet is possible").max_to;
-        let solution = super::solve(&river, &ranges, budget(200), &mut rng).expect("solvable");
-        assert!(offers_all_in(&solution, max_to), "{:?}", solution.actions());
-
         let mut short = table(&[40, 40]);
         short
             .start_hand(Deck::shuffled(&mut rng))
             .expect("hand starts");
-        act(&mut short, 0, Action::Call);
-        act(&mut short, 1, Action::Check);
-        let legal = short.legal_actions().expect("someone acts");
-        let max_to = legal.raise.expect("a bet is possible").max_to;
-        let solution = super::solve(&short, &ranges, budget(200), &mut rng).expect("solvable");
-        assert!(offers_all_in(&solution, max_to), "{:?}", solution.actions());
+        assert!(solve_offers_all_in(&short, &mut rng));
+    }
+
+    // A flop after the blinds were called, at `seat_count` seats of 1000.
+    fn flop(seat_count: usize) -> Table {
+        let mut table = table(&vec![1000; seat_count]);
+        table
+            .start_hand(Deck::shuffled(&mut StdRng::seed_from_u64(31)))
+            .expect("hand starts");
+        while table.board().is_empty() {
+            let legal = table.legal_actions().expect("someone acts");
+            let action = if legal.can_check() {
+                Action::Check
+            } else {
+                Action::Call
+            };
+            table.apply(legal.seat, action).expect("legal action");
+        }
+        table
+    }
+
+    // The streets a flop tree at `seat_count` seats has decisions on.
+    fn flop_tree_streets(seat_count: usize) -> HashSet<usize> {
+        let tree = tree::build(&flop(seat_count)).expect("tree builds");
+        assert!(tree.nodes.len() < tree::NODE_COUNT_MAX);
+        tree_streets(&tree)
+    }
+
+    // From the flop the tree plays the hand out to the river, on the flop,
+    // the turn and the river, up to four players. With more, it keeps the
+    // streets that fit within the node limit.
+    #[test]
+    fn a_flop_tree_plays_the_hand_out_within_bounds() {
+        for seat_count in [2, 3, 4] {
+            assert_eq!(
+                flop_tree_streets(seat_count),
+                HashSet::from([0, 1, 2]),
+                "{seat_count} seats"
+            );
+        }
+        assert_eq!(flop_tree_streets(5), HashSet::from([0, 1]));
+        assert_eq!(flop_tree_streets(6), HashSet::from([0]));
+    }
+
+    // What `seat` wins, summed over `deals` with their weights, when it plays
+    // the best response to the other seats' average strategies. Its choice
+    // at a decision depends only on its bucket there, as in the solve.
+    fn best_response(
+        tree: &tree::Tree,
+        solver: &Mccfr,
+        node: usize,
+        seat: usize,
+        deals: &[(Deal, f64)],
+    ) -> f64 {
+        match tree.nodes.get(node).expect("a node") {
+            tree::Node::FoldOut {
+                values,
+            } => {
+                let total: f64 = deals.iter().map(|(_, weight)| weight).sum();
+                total * values.get(seat).copied().unwrap_or_default()
+            }
+            tree::Node::Showdown {
+                contributions,
+                layer_start,
+                layer_end,
+            } => {
+                let layers = tree
+                    .layers
+                    .get(*layer_start..*layer_end)
+                    .unwrap_or_default();
+                let paid = contributions.get(seat).copied().unwrap_or_default();
+                deals
+                    .iter()
+                    .map(|(deal, weight)| {
+                        weight * (mccfr::showdown_winnings(layers, seat, deal) - paid)
+                    })
+                    .sum()
+            }
+            tree::Node::Decision(decision) => {
+                let bucket_of = |deal: &Deal| {
+                    deal.buckets
+                        .get(decision.seat)
+                        .and_then(|streets| streets.get(decision.street))
+                        .copied()
+                        .unwrap_or_default()
+                };
+                if decision.seat == seat {
+                    let buckets: HashSet<usize> =
+                        deals.iter().map(|(deal, _)| bucket_of(deal)).collect();
+                    buckets
+                        .into_iter()
+                        .map(|bucket| {
+                            let group: Vec<(Deal, f64)> = deals
+                                .iter()
+                                .filter(|(deal, _)| bucket_of(deal) == bucket)
+                                .copied()
+                                .collect();
+                            decision
+                                .children
+                                .iter()
+                                .map(|child| best_response(tree, solver, *child, seat, &group))
+                                .fold(f64::NEG_INFINITY, f64::max)
+                        })
+                        .sum()
+                } else {
+                    decision
+                        .children
+                        .iter()
+                        .enumerate()
+                        .map(|(action, child)| {
+                            let reached: Vec<(Deal, f64)> = deals
+                                .iter()
+                                .map(|(deal, weight)| {
+                                    let strategy =
+                                        solver.average_strategy(decision, bucket_of(deal));
+                                    (
+                                        *deal,
+                                        weight * strategy.get(action).copied().unwrap_or_default(),
+                                    )
+                                })
+                                .collect();
+                            best_response(tree, solver, *child, seat, &reached)
+                        })
+                        .sum()
+                }
+            }
+        }
+    }
+
+    // Heads-up, the mean of what each seat gains by best-responding, in big
+    // blinds per hand: zero at an equilibrium of the abstract game.
+    fn exploitability(
+        tree: &tree::Tree,
+        solver: &Mccfr,
+        deals: &[(Deal, f64)],
+    ) -> f64 {
+        let count = f64::from(u32::try_from(deals.len()).expect("a few deals"));
+        let gains: f64 = (0..2)
+            .map(|seat| best_response(tree, solver, tree::ROOT, seat, deals))
+            .sum();
+        gains / count / 2.0
+    }
+
+    // The solver converges on a whole hand: on a heads-up turn, its
+    // strategies grow much harder to exploit as it iterates.
+    #[test]
+    fn solving_a_turn_drives_exploitability_down() {
+        let mut table = flop(2);
+        while table.board().len() < 4 {
+            let legal = table.legal_actions().expect("someone acts");
+            table.apply(legal.seat, Action::Check).expect("legal check");
+        }
+        let ranges = vec![Range::uniform(); 2];
+        let tree = tree::build(&table).expect("tree builds");
+        assert!(tree.nodes.iter().any(|node| matches!(
+            node,
+            tree::Node::Decision(decision) if decision.street == 1
+        )));
+        let mut rng = StdRng::seed_from_u64(41);
+        let abstraction = Abstraction::build(table.board(), &ranges, &[0, 1], &mut rng)
+            .expect("abstraction builds");
+        let deals: Vec<(Deal, f64)> = (0..1_500)
+            .filter_map(|_| abstraction.sample_deal(&mut rng))
+            .map(|deal| (deal, 1.0))
+            .collect();
+        let exploitability_after = |iterations: u32| {
+            let mut solver = Mccfr::new(&tree, &abstraction);
+            solver.run(
+                budget(iterations),
+                std::time::Instant::now(),
+                &mut StdRng::seed_from_u64(42),
+            );
+            exploitability(&tree, &solver, &deals)
+        };
+        let early = exploitability_after(50);
+        let late = exploitability_after(20_000);
+        assert!(late >= -1e-9, "{late}");
+        assert!(late < early / 3.0, "after 50: {early}, after 20000: {late}");
+    }
+
+    // A river tree is unchanged: one street, no later decision.
+    #[test]
+    fn a_river_tree_has_one_street() {
+        let tree = tree::build(&heads_up_river("As Ad")).expect("tree builds");
+        assert!(tree.nodes.iter().all(|node| match node {
+            tree::Node::Decision(decision) => decision.street == 0,
+            _ => true,
+        }));
     }
 
     #[test]

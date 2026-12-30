@@ -71,7 +71,8 @@ pub enum Move {
 }
 
 // A move and its amount: the total a bet or raise goes to, or the chips a
-// call puts in. Folds and checks have none.
+// call puts in; an all-in, the seat's whole bet of the street, so every
+// all-in reads the same. Folds and checks have none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LastMove {
     pub kind: Move,
@@ -176,6 +177,8 @@ pub struct Game {
     moves: Vec<Option<LastMove>>,
     // The seat that moved last in the current betting round.
     last_actor: Option<SeatId>,
+    // What each seat has put in on the current street.
+    street_bets: Vec<Chips>,
     // The small then the big blind of the current hand.
     blinds_posted: Vec<(SeatId, Chips)>,
     outcome: Outcome,
@@ -204,6 +207,7 @@ impl Game {
             rebought: Chips::ZERO,
             moves: vec![None; seat_count],
             last_actor: None,
+            street_bets: vec![Chips::ZERO; seat_count],
             blinds_posted: Vec::new(),
             outcome: Outcome::default(),
             end: None,
@@ -392,13 +396,17 @@ impl Game {
                 } => {
                     self.moves.fill(None);
                     self.last_actor = None;
+                    self.street_bets.fill(Chips::ZERO);
                     self.blinds_posted.clear();
                     self.outcome = Outcome::default();
                 }
                 Event::BlindPosted {
                     seat,
                     amount,
-                } => self.blinds_posted.push((*seat, *amount)),
+                } => {
+                    self.add_street_bet(*seat, *amount);
+                    self.blinds_posted.push((*seat, *amount));
+                }
                 Event::Folded {
                     seat,
                 } => self.set_move(*seat, Move::Fold, None),
@@ -409,34 +417,46 @@ impl Game {
                     seat,
                     amount,
                     all_in,
-                } => self.set_move(
-                    *seat,
-                    if *all_in { Move::AllIn } else { Move::Call },
-                    Some(*amount),
-                ),
+                } => {
+                    let total = self.add_street_bet(*seat, *amount);
+                    if *all_in {
+                        self.set_move(*seat, Move::AllIn, Some(total));
+                    } else {
+                        self.set_move(*seat, Move::Call, Some(*amount));
+                    }
+                }
                 Event::Bet {
                     seat,
                     amount,
                     all_in,
-                } => self.set_move(
-                    *seat,
-                    if *all_in { Move::AllIn } else { Move::Bet },
-                    Some(*amount),
-                ),
+                } => {
+                    let total = self.add_street_bet(*seat, *amount);
+                    self.set_move(
+                        *seat,
+                        if *all_in { Move::AllIn } else { Move::Bet },
+                        Some(total),
+                    );
+                }
                 Event::Raised {
                     seat,
                     to,
                     all_in,
-                } => self.set_move(
-                    *seat,
-                    if *all_in { Move::AllIn } else { Move::Raise },
-                    Some(*to),
-                ),
+                } => {
+                    if let Some(bet) = self.street_bets.get_mut(seat.index()) {
+                        *bet = *to;
+                    }
+                    self.set_move(
+                        *seat,
+                        if *all_in { Move::AllIn } else { Move::Raise },
+                        Some(*to),
+                    );
+                }
                 // A new round clears what the seats still in it did.
                 Event::StreetDealt {
                     ..
                 } => {
                     self.last_actor = None;
+                    self.street_bets.fill(Chips::ZERO);
                     for (index, last) in self.moves.iter_mut().enumerate() {
                         let still_acting = self
                             .table
@@ -471,6 +491,21 @@ impl Game {
                 | Event::HandEnded => {}
             }
         }
+    }
+
+    // Adds `amount` to what `seat` put in on the street and returns the new
+    // total.
+    fn add_street_bet(
+        &mut self,
+        seat: SeatId,
+        amount: Chips,
+    ) -> Chips {
+        self.street_bets
+            .get_mut(seat.index())
+            .map_or(amount, |bet| {
+                *bet = bet.saturating_add(amount);
+                *bet
+            })
     }
 
     fn set_move(
@@ -752,6 +787,33 @@ mod tests {
                 }
             ))
         );
+    }
+
+    // Calling all-in reports the seat's whole bet of the street, as an all-in
+    // raise does, not only the chips the call adds.
+    #[test]
+    fn an_all_in_call_reports_the_street_total() {
+        let mut game = Game::start(config(1, None), 25).expect("valid game");
+        let shover = game.table().to_act().expect("someone acts");
+        let legal = game.table().legal_actions().expect("a decision");
+        let all_in = legal.raise.expect("a raise is possible").max_to;
+        act_as(
+            &mut game,
+            shover,
+            Action::Raise {
+                to: all_in,
+            },
+        );
+        let caller = game.table().to_act().expect("someone acts");
+        act_as(&mut game, caller, Action::Call);
+        let all_in_for = |amount| {
+            Some(LastMove {
+                kind: Move::AllIn,
+                amount: Some(amount),
+            })
+        };
+        assert_eq!(game.last_move(shover), all_in_for(all_in));
+        assert_eq!(game.last_move(caller), all_in_for(Chips::new(1_000)));
     }
 
     #[test]
