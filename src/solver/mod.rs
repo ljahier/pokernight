@@ -404,10 +404,6 @@ fn sample_opponents<R: Rng + ?Sized>(
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::time::{
-        Duration,
-        Instant,
-    };
 
     use rand::rngs::StdRng;
     use rand::{
@@ -911,43 +907,5 @@ mod tests {
             equity(hole("As Ad"), &[], &[], 10, &mut rng),
             Err(super::Error::InvalidEquityRequest)
         );
-    }
-
-    fn timed_solve(table: &Table) -> (u32, Duration) {
-        let ranges = vec![Range::uniform(); table.seats().len()];
-        let mut rng = StdRng::seed_from_u64(12);
-        let started = Instant::now();
-        let solution = solve(
-            table,
-            &ranges,
-            Budget {
-                iteration_max: 1_000_000,
-                time_limit: Some(Duration::from_secs(1)),
-            },
-            &mut rng,
-        )
-        .expect("solvable");
-        (solution.iterations(), started.elapsed())
-    }
-
-    #[test]
-    #[ignore = "timing, run in release with --ignored"]
-    #[expect(
-        clippy::print_stderr,
-        reason = "the timing test reports the solver throughput"
-    )]
-    fn solver_timing() {
-        let mut six_max = table(&[2_000; 6]);
-        six_max
-            .start_hand(Deck::shuffled(&mut StdRng::seed_from_u64(13)))
-            .expect("hand starts");
-        let node_count = tree::build(&six_max).expect("tree builds").nodes.len();
-        let (iterations, elapsed) = timed_solve(&six_max);
-        eprintln!("6-max preflop: {node_count} nodes, {iterations} iterations in {elapsed:?}");
-        assert!(elapsed < Duration::from_millis(1_500));
-
-        let (iterations, elapsed) = timed_solve(&heads_up_river("As Ad"));
-        eprintln!("heads-up river: {iterations} iterations in {elapsed:?}");
-        assert!(elapsed < Duration::from_millis(1_500));
     }
 }

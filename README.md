@@ -126,3 +126,14 @@ cargo nextest run --all-targets --all-features --run-ignored all --no-fail-fast
 cargo deny check
 cargo audit
 ```
+
+## Benches
+
+Measurements live in `benches/`, not in the tests:
+
+```sh
+# Solver speed on a 6-max preflop and a heads-up river (criterion).
+cargo bench --bench solver
+# How often the bots give up to constant pot-share bets with any two cards.
+cargo bench --bench steals
+```

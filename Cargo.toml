@@ -34,3 +34,14 @@ wildcard_imports = "deny"
 
 [lints.cargo]
 unused_dependencies = "warn"
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "solver"
+harness = false
+
+[[bench]]
+name = "steals"
+harness = false

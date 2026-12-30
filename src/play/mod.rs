@@ -138,7 +138,9 @@ pub struct Thought {
 // legal action stands in when no strategy can be computed.
 pub fn think(request: Request) -> Thought { decide(request, BOT_BUDGET) }
 
-fn decide(
+// `think` within `budget`: a smaller one makes a weaker but faster bot, for
+// measuring the bots over many hands.
+pub fn decide(
     request: Request,
     budget: Budget,
 ) -> Thought {
