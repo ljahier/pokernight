@@ -1,6 +1,7 @@
 // Small building blocks shared by the screens: texts and buttons in the
 // pokernight styles.
 
+use iced::widget::text::Wrapping;
 use iced::widget::{
     Button,
     Text,
@@ -74,7 +75,10 @@ pub fn action(
         Size::Large => (66.0, 17.0, 14.0),
     };
     // Without a colour of their own, the texts take the button's.
-    let caption = text(caption).size(font_size).font(style::BOLD);
+    let caption = text(caption)
+        .size(font_size)
+        .font(style::BOLD)
+        .wrapping(Wrapping::None);
     let content: Element<'static, Message> = match detail {
         Some(detail) => column![caption, text(detail).size(14).font(style::BOLD)]
             .align_x(Alignment::Center)
@@ -98,7 +102,7 @@ pub fn choices<T: Copy + PartialEq + 'static>(
     let segments = options.iter().map(|(value, caption)| {
         button(container(text(caption.clone()).size(15).font(style::SEMIBOLD)).center(Length::Fill))
             .width(Length::Fill)
-            .height(40)
+            .height(34)
             .padding(0)
             .style(style::segment(*value == chosen))
             .on_press(message(*value))
@@ -116,5 +120,5 @@ pub fn setting(
     name: &str,
     choices: Element<'static, Message>,
 ) -> Element<'static, Message> {
-    column![label(name), choices].spacing(8).into()
+    column![label(name), choices].spacing(6).into()
 }

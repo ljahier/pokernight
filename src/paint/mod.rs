@@ -54,7 +54,7 @@ use crate::cards::Card;
 
 // Pixels per design pixel: sharp on high-density screens.
 const SCALE_PIXELS: u32 = 2;
-const SCALE: f32 = 2.0;
+pub const SCALE: f32 = 2.0;
 
 const INTER_EXTRA_BOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-ExtraBold.ttf");
 const PLAYFAIR_BOLD: &[u8] = include_bytes!("../../assets/fonts/PlayfairDisplay-Bold.ttf");

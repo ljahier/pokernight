@@ -145,8 +145,8 @@ pub fn view(
     let mut layers = Layers::new()
         .sprite_corner(&art.table, (0.0, 0.0))
         .at(32.0, 26.0, top_bar(state))
-        .at(1440.0 - 32.0 - 236.0, 26.0, top_buttons(state.paused))
-        .centered((720.0, 50.0), 520.0, 44.0, scene_switcher(state.scene));
+        .at(1440.0 - 32.0 - 114.0, 26.0, menu_button())
+        .at(32.0, 100.0, scene_switcher(state.scene));
 
     layers = pot(layers, art, table);
     layers = board(layers, art, table);
@@ -186,37 +186,11 @@ fn top_bar(state: &State) -> Element<'static, Message> {
     .into()
 }
 
-fn top_buttons(paused: bool) -> Element<'static, Message> {
-    let pause = if paused {
-        ui::action(
-            Tone::Dark,
-            Size::Small,
-            wording::RESUME,
-            None,
-            Message::Resume,
-        )
-    } else {
-        ui::action(
-            Tone::Dark,
-            Size::Small,
-            wording::PAUSE,
-            None,
-            Message::Pause,
-        )
-    };
-    row![
-        pause.width(114),
-        ui::action(
-            Tone::Dark,
-            Size::Small,
-            wording::LEAVE,
-            None,
-            Message::Leave
-        )
+// Opens the menu, as Escape does; leaving the game is in the menu.
+fn menu_button() -> Element<'static, Message> {
+    ui::action(Tone::Dark, Size::Small, wording::MENU, None, Message::Pause)
         .width(114)
-    ]
-    .spacing(8)
-    .into()
+        .into()
 }
 
 // Review aid: jumps straight to any moment of a hand.
@@ -235,12 +209,12 @@ fn scene_switcher(current: Scene) -> Element<'static, Message> {
         .map(|(scene, _)| *scene)
         .find(|scene| std::mem::discriminant(scene) == std::mem::discriminant(&current))
         .unwrap_or(current);
-    row![
+    column![
         ui::label(wording::PREVIEW),
         ui::choices(&scenes, chosen, Message::Show)
     ]
-    .spacing(12)
-    .align_y(Alignment::Center)
+    .spacing(6)
+    .width(460)
     .into()
 }
 
@@ -337,7 +311,8 @@ fn bet(
         container(ui::styled(label, 16.0, style::SEMIBOLD, style::WHITE))
             .width(pill_width)
             .height(28)
-            .center(Length::Fill)
+            .center_x(Length::Fixed(pill_width))
+            .center_y(Length::Fixed(28.0))
             .style(style::pill(14.0)),
     );
     if let Some(chip) = art.chip(BET_CHIP) {
@@ -743,31 +718,31 @@ fn turn_dock(
         ),
     ]
     .spacing(6)
-    .width(190);
+    .width(170);
     if let Some(share) = state.turn_share {
         let bar = container(Space::new().width(Length::FillPortion(1)))
-            .width(Length::Fixed(186.0 * share.clamp(0.0, 1.0)))
+            .width(Length::Fixed(166.0 * share.clamp(0.0, 1.0)))
             .height(6)
             .style(style::timer_bar);
-        info = info.push(container(bar).width(186).height(6).style(style::well));
+        info = info.push(container(bar).width(166).height(6).style(style::well));
     }
     let raise = column![
         row![
-            container(ui::choices(&presets, raise_to, Message::RaiseTo)).width(340),
-            Space::new().width(Length::Fill),
+            ui::choices(&presets, raise_to, Message::RaiseTo),
             container(ui::styled(
                 wording::chips(raise_to),
                 18.0,
                 style::BOLD,
                 style::STACK
             ))
-            .width(90)
-            .height(36)
+            .width(80)
+            .height(42)
             .padding([0.0, 12.0])
             .align_x(Alignment::End)
             .align_y(Alignment::Center)
             .style(style::well),
         ]
+        .spacing(8)
         .align_y(Alignment::Center),
         slider(
             min_raise_to..=max_raise_to.max(min_raise_to),
@@ -802,7 +777,7 @@ fn turn_dock(
                 None,
                 Message::Act(Play::Fold)
             )
-            .width(118),
+            .width(132),
             ui::action(
                 Tone::Felt,
                 Size::Large,
@@ -810,7 +785,7 @@ fn turn_dock(
                 call_detail,
                 Message::Act(Play::CheckOrCall)
             )
-            .width(112),
+            .width(120),
             ui::action(
                 Tone::Gold,
                 Size::Large,
@@ -818,9 +793,9 @@ fn turn_dock(
                 Some(wording::chips(raise_to)),
                 Message::Act(Play::Raise)
             )
-            .width(132),
+            .width(140),
         ]
-        .spacing(12),
+        .spacing(10),
     ]
     .spacing(24)
     .align_y(Alignment::Center)
@@ -845,14 +820,25 @@ fn pause(layers: Layers) -> Layers {
                 ui::title(wording::PAUSED, 64.0),
                 ui::muted(wording::PAUSED_DETAIL),
                 Space::new().height(12),
-                ui::action(
-                    Tone::Gold,
-                    Size::Medium,
-                    wording::RESUME,
-                    None,
-                    Message::Resume
-                )
-                .width(220),
+                row![
+                    ui::action(
+                        Tone::Gold,
+                        Size::Medium,
+                        wording::RESUME,
+                        None,
+                        Message::Resume
+                    )
+                    .width(220),
+                    ui::action(
+                        Tone::Dark,
+                        Size::Medium,
+                        wording::LEAVE,
+                        None,
+                        Message::Leave
+                    )
+                    .width(220),
+                ]
+                .spacing(16),
             ]
             .spacing(12)
             .align_x(Alignment::Center),

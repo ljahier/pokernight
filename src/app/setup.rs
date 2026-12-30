@@ -115,7 +115,7 @@ fn form(settings: Settings) -> Element<'static, Message> {
             ))
         ),
     ]
-    .spacing(14)
+    .spacing(12)
     .width(Length::Fill);
     let start = ui::action(
         Tone::Gold,
@@ -140,11 +140,11 @@ fn form(settings: Settings) -> Element<'static, Message> {
         ),
         row![Space::new().width(Length::Fill), start],
     ]
-    .spacing(14)
+    .spacing(12)
     .width(Length::Fill);
     container(row![left, right].spacing(36))
         .width(PANEL_WIDTH)
         .height(PANEL_HEIGHT)
-        .padding([22.0, 34.0])
+        .padding([20.0, 32.0])
         .into()
 }

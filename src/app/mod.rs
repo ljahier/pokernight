@@ -10,6 +10,7 @@ mod table;
 mod ui;
 mod wording;
 
+use std::cell::Cell;
 use std::time::{
     Duration,
     Instant,
@@ -20,6 +21,7 @@ use iced::{
     Size,
     Subscription,
     Task,
+    keyboard,
     time,
     window,
 };
@@ -42,10 +44,11 @@ use crate::paint::{
 
 pub const STAGE_WIDTH: f32 = 1440.0;
 pub const STAGE_HEIGHT: f32 = 960.0;
-// The window holds the whole stage; at the scale below it is 1152 x 768
-// points on screen.
-const WINDOW: Size = Size::new(1440.0, 960.0);
+// The window opens on the whole stage at four fifths of its size, 1152 x 768
+// points, and the stage follows the window when it is resized.
+const WINDOW: Size = Size::new(STAGE_WIDTH, STAGE_HEIGHT);
 const SCALE: f32 = 0.8;
+const MIN_SCALE: f32 = 0.4;
 const WAITING: Duration = Duration::from_millis(2_500);
 const AUTO_DEAL: Duration = Duration::from_secs(6);
 
@@ -59,12 +62,12 @@ pub fn run() -> iced::Result {
         .title(wording::TITLE)
         .window(window::Settings {
             size: WINDOW,
-            resizable: false,
+            resizable: true,
             ..window::Settings::default()
         })
         .default_font(style::INTER)
         .subscription(App::subscription)
-        .scale_factor(|_| SCALE)
+        .scale_factor(App::scale_factor)
         .run()
 }
 
@@ -92,6 +95,8 @@ pub enum Play {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Message {
+    Resized(Size),
+    Escape,
     Tick(Instant),
     Choose(Choice),
     Start,
@@ -108,6 +113,11 @@ pub enum Message {
 
 pub struct App {
     art: Option<Art>,
+    // How many screen points one stage unit takes.
+    scale: f32,
+    // The scale iced last read from `scale_factor` and converts window sizes
+    // with; it lags behind `scale` while resize events queue up.
+    applied_scale: Cell<f32>,
     screen: Screen,
     settings: Settings,
     scene: Scene,
@@ -133,6 +143,8 @@ impl App {
     fn new(art: Option<Art>) -> Self {
         let mut app = Self {
             art,
+            scale: SCALE,
+            applied_scale: Cell::new(SCALE),
             screen: Screen::Setup,
             settings: Settings::default(),
             scene: Scene::Turn,
@@ -147,6 +159,25 @@ impl App {
         app
     }
 
+    fn scale_factor(&self) -> f32 {
+        self.applied_scale.set(self.scale);
+        self.scale
+    }
+
+    // iced reports the new size in stage units at the scale it applies; back
+    // in screen points it gives the scale that fits the stage into the window.
+    fn resize(
+        &mut self,
+        size: Size,
+    ) {
+        let applied = self.applied_scale.get();
+        let width = size.width * applied;
+        let height = size.height * applied;
+        self.scale = (width / STAGE_WIDTH)
+            .min(height / STAGE_HEIGHT)
+            .max(MIN_SCALE);
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let clock_runs = self.screen == Screen::Table
             && !self.paused
@@ -155,10 +186,23 @@ impl App {
                 Scene::Waiting | Scene::Showdown => true,
                 Scene::Over(_) => false,
             };
+        let resize = Subscription::batch([
+            window::resize_events().map(|(_, size)| Message::Resized(size)),
+            keyboard::listen().filter_map(|event| match event {
+                keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    ..
+                } => Some(Message::Escape),
+                _ => None,
+            }),
+        ]);
         if clock_runs {
-            time::every(Duration::from_millis(100)).map(Message::Tick)
+            Subscription::batch([
+                resize,
+                time::every(Duration::from_millis(100)).map(Message::Tick),
+            ])
         } else {
-            Subscription::none()
+            resize
         }
     }
 
@@ -167,6 +211,7 @@ impl App {
         message: Message,
     ) -> Task<Message> {
         match message {
+            Message::Resized(size) => self.resize(size),
             Message::Tick(now) => self.tick(now),
             Message::Choose(choice) => {
                 self.choose(choice);
@@ -183,6 +228,14 @@ impl App {
                 self.screen = Screen::Setup;
                 self.paused = false;
             }
+            Message::Escape if self.screen == Screen::Table => {
+                return self.update(if self.paused {
+                    Message::Resume
+                } else {
+                    Message::Pause
+                });
+            }
+            Message::Escape => {}
             Message::Pause => self.paused = true,
             Message::Resume => {
                 self.paused = false;

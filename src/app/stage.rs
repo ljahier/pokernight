@@ -10,7 +10,9 @@ use iced::{
     ContentFit,
     Element,
     Length,
+    Rectangle,
 };
+use num_traits::ToPrimitive;
 
 use super::{
     Message,
@@ -19,6 +21,7 @@ use super::{
 };
 use crate::paint::{
     Art,
+    SCALE,
     Sprite,
 };
 
@@ -77,13 +80,13 @@ impl Layers {
         center: (f32, f32),
         opacity: f32,
     ) -> Self {
-        self.at(
-            center.0 - sprite.width / 2.0,
-            center.1 - sprite.height / 2.0,
-            image(sprite.handle.clone())
-                .width(sprite.width)
-                .height(sprite.height)
-                .opacity(opacity),
+        self.image(
+            sprite,
+            (
+                center.0 - sprite.width / 2.0,
+                center.1 - sprite.height / 2.0,
+            ),
+            opacity,
         )
     }
 
@@ -93,12 +96,38 @@ impl Layers {
         sprite: &Sprite,
         corner: (f32, f32),
     ) -> Self {
+        self.image(
+            sprite,
+            (corner.0 - sprite.margin, corner.1 - sprite.margin),
+            1.0,
+        )
+    }
+
+    // `sprite` with its top-left pixel at `origin`. A placed widget cannot
+    // reach past the stage's right and bottom edges, which would squeeze the
+    // image, so the part beyond them, a shadow at most, is cropped off.
+    fn image(
+        self,
+        sprite: &Sprite,
+        origin: (f32, f32),
+        opacity: f32,
+    ) -> Self {
+        let width = (STAGE_WIDTH - origin.0).clamp(0.0, sprite.width);
+        let height = (STAGE_HEIGHT - origin.1).clamp(0.0, sprite.height);
+        let pixels = |length: f32| (length * SCALE).floor().to_u32().unwrap_or(0);
         self.at(
-            corner.0 - sprite.margin,
-            corner.1 - sprite.margin,
+            origin.0,
+            origin.1,
             image(sprite.handle.clone())
-                .width(sprite.width)
-                .height(sprite.height),
+                .width(width)
+                .height(height)
+                .crop(Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: pixels(width),
+                    height: pixels(height),
+                })
+                .opacity(opacity),
         )
     }
 
@@ -114,9 +143,8 @@ impl Layers {
             center.0 - width / 2.0,
             center.1 - height / 2.0,
             container(content)
-                .width(width)
-                .height(height)
-                .center(Length::Fill),
+                .center_x(Length::Fixed(width))
+                .center_y(Length::Fixed(height)),
         )
     }
 
