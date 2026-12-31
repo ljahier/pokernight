@@ -46,7 +46,10 @@ pub use self::chip::{
     ChipArt,
     ChipColor,
 };
-pub use self::icon::icon;
+pub use self::icon::{
+    icon,
+    icon_at,
+};
 pub use self::token::{
     AvatarArt,
     Glow,

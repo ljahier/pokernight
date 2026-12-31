@@ -10,7 +10,13 @@ use crate::evaluator::{
     HandCategory,
     HandRank,
 };
+use crate::game::SEAT_COUNT_MAX;
+use crate::net::{
+    Closing,
+    Refusal,
+};
 use crate::paint::Persona;
+use crate::room::Rules;
 
 pub const TITLE: &str = "Poker";
 pub const ART_FAILED: &str = "Les images du jeu n'ont pas pu être préparées.";
@@ -49,6 +55,65 @@ pub const GAME_OVER: &str = "Partie terminée";
 pub const SPLIT_POT: &str = "Pot partagé";
 pub const DEALING: &str = "Distribution";
 pub const SHOWDOWN: &str = "Abattage";
+// Playing with friends.
+pub const FRIENDS_SUBTITLE: &str = "Texas Hold'em entre amis";
+pub const MODE_SOLO: &str = "Contre l'ordinateur";
+pub const MODE_HOST: &str = "Héberger une table";
+pub const MODE_JOIN: &str = "Rejoindre une table";
+pub const YOUR_NAME: &str = "Votre nom";
+pub const NAME_PLACEHOLDER: &str = "Votre prénom";
+pub const TABLE_CODE: &str = "Code de la table";
+pub const CODE_PLACEHOLDER: &str = "Collez le code reçu";
+pub const OPEN_TABLE: &str = "Ouvrir la table";
+pub const JOIN: &str = "Rejoindre";
+pub const OPENING: &str = "Ouverture de la table…";
+pub const CONNECTING: &str = "Connexion à la table…";
+pub const INVALID_NAME: &str = "Choisissez un nom de 1 à 16 caractères.";
+pub const MISSING_CODE: &str = "Collez le code que l'hôte vous a envoyé.";
+pub const SHARE_CODE: &str = "Code à envoyer à vos amis";
+pub const COPY_CODE: &str = "Copier le code";
+pub const PLAYERS: &str = "Joueurs";
+pub const WAITING_PLAYERS: &str = "En attente d'au moins un autre joueur.";
+pub const WAITING_HOST: &str = "L'hôte lance la partie quand tout le monde est là.";
+pub const ONLINE_DETAIL: &str = "La partie continue sans vous attendre. Échap pour revenir.";
+
+pub fn closing(closing: Closing) -> &'static str {
+    match closing {
+        Closing::OpenFailed => "La table n'a pas pu être ouverte. Vérifiez votre connexion.",
+        Closing::InvalidCode => "Ce code ne correspond à aucune table.",
+        Closing::Unreachable => "L'hôte est injoignable. Vérifiez le code et votre connexion.",
+        Closing::HostLeft => "La table est fermée : la connexion avec l'hôte est perdue.",
+    }
+}
+
+pub fn refusal(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::Full => "La table est complète.",
+        Refusal::Started => "La partie a déjà commencé sans vous.",
+        Refusal::NameTaken => "Ce nom est déjà pris à cette table.",
+        Refusal::InvalidName => INVALID_NAME,
+    }
+}
+
+// "2 / 6"
+pub fn player_count(count: usize) -> String { format!("{count} / {SEAT_COUNT_MAX}") }
+
+// "Blindes 5 / 10, tapis de 100 blindes, 50 mains, 30 s par action"
+pub fn rules(rules: Rules) -> String {
+    let hands = rules.hand_limit.map_or_else(
+        || "mains illimitées".to_owned(),
+        |count| format!("{count} mains"),
+    );
+    let timer = rules.turn_seconds.map_or_else(
+        || "sans minuteur".to_owned(),
+        |seconds| format!("{seconds} s par action"),
+    );
+    format!(
+        "Blindes {}, tapis de {}, {hands}, {timer}",
+        blinds(rules.big_blind / 2, rules.big_blind),
+        big_blinds(rules.stack_big_blinds)
+    )
+}
 
 pub fn persona(persona: Persona) -> &'static str {
     match persona {
@@ -144,14 +209,15 @@ pub fn badge_with(
     }
 }
 
-// "Ada relance à 60", "Vous suivez 20", "Basile se couche."
+// "Ada relance à 60", "Vous suivez 20", "Basile se couche." `hero` says the
+// player is the one who moved.
 pub fn action_line(
-    who: Persona,
+    name: &str,
+    hero: bool,
     played: Badge,
     amount: Option<u32>,
 ) -> String {
     let amount = amount.map(chips).unwrap_or_default();
-    let hero = who == Persona::Hero;
     let verb = match (played, hero) {
         (Badge::Fold, true) => "vous couchez".to_owned(),
         (Badge::Fold, false) => "se couche".to_owned(),
@@ -167,7 +233,7 @@ pub fn action_line(
         (Badge::AllIn, false) => format!("fait tapis à {amount}"),
         (Badge::Wins | Badge::Shows | Badge::Out, _) => badge(played).to_lowercase(),
     };
-    format!("{} {}.", persona(who), verb.trim_end())
+    format!("{name} {}.", verb.trim_end())
 }
 
 pub fn end_reason(
@@ -261,11 +327,12 @@ pub fn hand(hand: &HandRank) -> String {
     }
 }
 
-// "Vous gagnez 240", "Ada gagne 240" or a split pot.
-pub fn winners(winners: &[(Persona, u32)]) -> String {
+// "Vous gagnez 240", "Ada gagne 240" or a split pot, from each winner's
+// name, whether they are the player, and what they won.
+pub fn winners(winners: &[(String, bool, u32)]) -> String {
     match winners {
-        [(Persona::Hero, amount)] => format!("Vous gagnez {}", chips(*amount)),
-        [(who, amount)] => format!("{} gagne {}", persona(*who), chips(*amount)),
+        [(_, true, amount)] => format!("Vous gagnez {}", chips(*amount)),
+        [(name, false, amount)] => format!("{name} gagne {}", chips(*amount)),
         _ => SPLIT_POT.to_owned(),
     }
 }

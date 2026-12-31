@@ -10,6 +10,7 @@ use iced::widget::{
     container,
     row,
     text,
+    text_input,
 };
 use iced::{
     Alignment,
@@ -112,6 +113,20 @@ pub fn choices<T: Copy + PartialEq + 'static>(
         .padding(4)
         .style(style::well)
         .width(Length::Fill)
+        .into()
+}
+
+// A one-line text field: what was typed, sent with `message` at each change.
+pub fn field(
+    placeholder: &str,
+    value: &str,
+    message: impl Fn(String) -> Message + 'static,
+) -> Element<'static, Message> {
+    text_input(placeholder, value)
+        .on_input(message)
+        .size(15)
+        .padding([10.0, 14.0])
+        .style(style::field)
         .into()
 }
 

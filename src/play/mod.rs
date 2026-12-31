@@ -2,6 +2,9 @@
 // the hand count and what happened in the current hand, for a front end to
 // show and drive. Seat 0 is the player, the bots follow.
 
+mod ledger;
+mod snapshot;
+
 use std::time::Duration;
 
 use rand::rngs::StdRng;
@@ -10,6 +13,13 @@ use rand::{
     SeedableRng,
 };
 
+pub use self::ledger::Ledger;
+pub use self::snapshot::{
+    SeatSnapshot,
+    Seating,
+    Snapshot,
+    Standing,
+};
 use crate::bot;
 use crate::cards::{
     Card,
@@ -21,10 +31,8 @@ use crate::game::{
     self,
     Action,
     Blinds,
-    Event,
     LegalActions,
     SeatId,
-    SeatStatus,
     Table,
 };
 use crate::solver::{
@@ -60,7 +68,7 @@ pub struct Config {
 }
 
 // The last thing a seat did in the current betting round.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Move {
     Fold,
     Check,
@@ -73,28 +81,29 @@ pub enum Move {
 // A move and its amount: the total a bet or raise goes to, or the chips a
 // call puts in; an all-in, the seat's whole bet of the street, so every
 // all-in reads the same. Folds and checks have none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LastMove {
     pub kind: Move,
     pub amount: Option<Chips>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum End {
     Busted,
     WonAll,
     HandLimit,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Phase {
     HeroToAct(LegalActions),
-    BotToAct(SeatId),
+    // Another seat is to act: a bot, or another player.
+    OpponentToAct(SeatId),
     HandOver,
     Over(End),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Win {
     pub seat: SeatId,
     pub amount: Chips,
@@ -102,7 +111,7 @@ pub struct Win {
     pub hand: Option<HandRank>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Shown {
     pub seat: SeatId,
     pub hole_cards: [Card; 2],
@@ -110,7 +119,7 @@ pub struct Shown {
 }
 
 // How the last hand ended.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Outcome {
     pub wins: Vec<Win>,
     pub shown: Vec<Shown>,
@@ -174,14 +183,7 @@ pub struct Game {
     rng: StdRng,
     hands_dealt: u32,
     rebought: Chips,
-    moves: Vec<Option<LastMove>>,
-    // The seat that moved last in the current betting round.
-    last_actor: Option<SeatId>,
-    // What each seat has put in on the current street.
-    street_bets: Vec<Chips>,
-    // The small then the big blind of the current hand.
-    blinds_posted: Vec<(SeatId, Chips)>,
-    outcome: Outcome,
+    ledger: Ledger,
     end: Option<End>,
 }
 
@@ -205,11 +207,7 @@ impl Game {
             rng: StdRng::seed_from_u64(seed),
             hands_dealt: 0,
             rebought: Chips::ZERO,
-            moves: vec![None; seat_count],
-            last_actor: None,
-            street_bets: vec![Chips::ZERO; seat_count],
-            blinds_posted: Vec::new(),
-            outcome: Outcome::default(),
+            ledger: Ledger::new(seat_count),
             end: None,
         };
         game.deal()?;
@@ -229,18 +227,15 @@ impl Game {
         &self,
         seat: SeatId,
     ) -> Option<LastMove> {
-        self.moves.get(seat.index()).copied().flatten()
+        self.ledger.last_move(seat)
     }
 
     // The latest move of the current betting round and who made it.
-    pub fn last_action(&self) -> Option<(SeatId, LastMove)> {
-        let seat = self.last_actor?;
-        Some((seat, self.last_move(seat)?))
-    }
+    pub fn last_action(&self) -> Option<(SeatId, LastMove)> { self.ledger.last_action() }
 
-    pub fn blinds_posted(&self) -> &[(SeatId, Chips)] { &self.blinds_posted }
+    pub fn blinds_posted(&self) -> &[(SeatId, Chips)] { self.ledger.blinds_posted() }
 
-    pub fn outcome(&self) -> &Outcome { &self.outcome }
+    pub fn outcome(&self) -> &Outcome { self.ledger.outcome() }
 
     pub fn phase(&self) -> Phase {
         if let Some(end) = self.end {
@@ -248,12 +243,30 @@ impl Game {
         }
         match self.table.legal_actions() {
             Some(legal) if legal.seat == HERO => Phase::HeroToAct(legal),
-            Some(legal) => Phase::BotToAct(legal.seat),
+            Some(legal) => Phase::OpponentToAct(legal.seat),
             None => Phase::HandOver,
         }
     }
 
     pub fn hero_stack(&self) -> Chips { self.stack(HERO) }
+
+    // What the player sees of the game.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot::build(
+            &self.table,
+            &self.ledger,
+            Standing {
+                viewer: HERO,
+                seating: Seating::Bots,
+                hand_number: self.hands_dealt,
+                phase: self.phase(),
+                can_rebuy: self.can_rebuy(),
+                net: self.net(),
+                rebought: self.rebought,
+                elapsed: Duration::ZERO,
+            },
+        )
+    }
 
     // The player's chips minus the starting stack and the rebuys.
     pub fn net(&self) -> i128 {
@@ -371,7 +384,7 @@ impl Game {
         let deck = Deck::shuffled(&mut self.rng);
         let events = self.table.start_hand(deck)?;
         self.hands_dealt = self.hands_dealt.saturating_add(1);
-        self.record(&events);
+        self.ledger.record(&self.table, &events);
         Ok(())
     }
 
@@ -381,146 +394,8 @@ impl Game {
         action: Action,
     ) -> Result<(), Error> {
         let events = self.table.apply(seat, action)?;
-        self.record(&events);
+        self.ledger.record(&self.table, &events);
         Ok(())
-    }
-
-    fn record(
-        &mut self,
-        events: &[Event],
-    ) {
-        for event in events {
-            match event {
-                Event::HandStarted {
-                    ..
-                } => {
-                    self.moves.fill(None);
-                    self.last_actor = None;
-                    self.street_bets.fill(Chips::ZERO);
-                    self.blinds_posted.clear();
-                    self.outcome = Outcome::default();
-                }
-                Event::BlindPosted {
-                    seat,
-                    amount,
-                } => {
-                    self.add_street_bet(*seat, *amount);
-                    self.blinds_posted.push((*seat, *amount));
-                }
-                Event::Folded {
-                    seat,
-                } => self.set_move(*seat, Move::Fold, None),
-                Event::Checked {
-                    seat,
-                } => self.set_move(*seat, Move::Check, None),
-                Event::Called {
-                    seat,
-                    amount,
-                    all_in,
-                } => {
-                    let total = self.add_street_bet(*seat, *amount);
-                    if *all_in {
-                        self.set_move(*seat, Move::AllIn, Some(total));
-                    } else {
-                        self.set_move(*seat, Move::Call, Some(*amount));
-                    }
-                }
-                Event::Bet {
-                    seat,
-                    amount,
-                    all_in,
-                } => {
-                    let total = self.add_street_bet(*seat, *amount);
-                    self.set_move(
-                        *seat,
-                        if *all_in { Move::AllIn } else { Move::Bet },
-                        Some(total),
-                    );
-                }
-                Event::Raised {
-                    seat,
-                    to,
-                    all_in,
-                } => {
-                    if let Some(bet) = self.street_bets.get_mut(seat.index()) {
-                        *bet = *to;
-                    }
-                    self.set_move(
-                        *seat,
-                        if *all_in { Move::AllIn } else { Move::Raise },
-                        Some(*to),
-                    );
-                }
-                // A new round clears what the seats still in it did.
-                Event::StreetDealt {
-                    ..
-                } => {
-                    self.last_actor = None;
-                    self.street_bets.fill(Chips::ZERO);
-                    for (index, last) in self.moves.iter_mut().enumerate() {
-                        let still_acting = self
-                            .table
-                            .seat(SeatId::new(index))
-                            .is_ok_and(|seat| seat.status() == SeatStatus::Active);
-                        if still_acting {
-                            *last = None;
-                        }
-                    }
-                }
-                Event::ShowedDown {
-                    seat,
-                    hole_cards,
-                    hand,
-                } => self.outcome.shown.push(Shown {
-                    seat: *seat,
-                    hole_cards: *hole_cards,
-                    hand: hand.clone(),
-                }),
-                Event::PotWon {
-                    seat,
-                    amount,
-                    hand,
-                } => self.outcome.wins.push(Win {
-                    seat: *seat,
-                    amount: *amount,
-                    hand: hand.clone(),
-                }),
-                Event::UncalledBetReturned {
-                    ..
-                }
-                | Event::HandEnded => {}
-            }
-        }
-    }
-
-    // Adds `amount` to what `seat` put in on the street and returns the new
-    // total.
-    fn add_street_bet(
-        &mut self,
-        seat: SeatId,
-        amount: Chips,
-    ) -> Chips {
-        self.street_bets
-            .get_mut(seat.index())
-            .map_or(amount, |bet| {
-                *bet = bet.saturating_add(amount);
-                *bet
-            })
-    }
-
-    fn set_move(
-        &mut self,
-        seat: SeatId,
-        kind: Move,
-        amount: Option<Chips>,
-    ) {
-        if let Some(last) = self.moves.get_mut(seat.index()) {
-            *last = Some(LastMove {
-                kind,
-                amount,
-            });
-            self.last_actor = Some(seat);
-        }
     }
 }
 
@@ -618,7 +493,7 @@ mod tests {
         assert!(hero.hole_cards().is_some());
         assert!(matches!(
             game.phase(),
-            Phase::HeroToAct(_) | Phase::BotToAct(_)
+            Phase::HeroToAct(_) | Phase::OpponentToAct(_)
         ));
     }
 
@@ -665,10 +540,10 @@ mod tests {
     fn a_rebuy_tops_the_player_up_and_counts_against_the_result() {
         let mut game = Game::start(config(1, None), 9).expect("valid game");
         // The player folds every spot of the hand until it ends.
-        while let Phase::HeroToAct(_) | Phase::BotToAct(_) = game.phase() {
+        while let Phase::HeroToAct(_) | Phase::OpponentToAct(_) = game.phase() {
             match game.phase() {
                 Phase::HeroToAct(_) => game.act(Action::Fold, None).expect("legal"),
-                Phase::BotToAct(seat) => game
+                Phase::OpponentToAct(seat) => game
                     .play(Thought {
                         seat,
                         action: Action::Call,
@@ -724,7 +599,7 @@ mod tests {
     #[test]
     fn the_bots_read_the_players_action() {
         let mut game = Game::start(config(2, None), 17).expect("valid game");
-        while let Phase::BotToAct(_) = game.phase() {
+        while let Phase::OpponentToAct(_) = game.phase() {
             let request = game.request().expect("a bot is to act");
             game.play(decide(request, small_budget()))
                 .expect("legal action");

@@ -37,13 +37,34 @@ use crate::cards::{
 
 // The icon is drawn on 128 units, rasterised at twice that.
 const SIZE: f32 = 128.0;
+const SIZE_UNITS: u16 = 128;
 
-// The icon as straight RGBA bytes, with its width and height in pixels.
-pub fn icon() -> Result<(Vec<u8>, u32, u32), Error> {
+// The window's icon as straight RGBA bytes, with its width and height in
+// pixels: 256 x 256.
+pub fn icon() -> Result<(Vec<u8>, u32, u32), Error> { icon_at(1, 0) }
+
+// The icon drawn `zoom` times larger, with `padding` units of transparent
+// margin on each side: an application bundle wants it at 1024 pixels, with
+// room around the tile.
+pub fn icon_at(
+    zoom: u16,
+    padding: u16,
+) -> Result<(Vec<u8>, u32, u32), Error> {
     let fonts = Fonts::load()?;
     let textures = Textures::load()?;
-    let mut pixmap = canvas(128, 128)?;
-    let base = super::at(0.0);
+    let side = SIZE_UNITS
+        .saturating_mul(zoom)
+        .saturating_add(padding.saturating_mul(2));
+    let mut pixmap = canvas(side, side)?;
+    let scale = f32::from(zoom);
+    let base = super::at(f32::from(padding)).pre_scale(scale, scale);
+    // Shadows are laid in canvas units, so they grow with the drawing.
+    let shadow = |dy: f32, blur: u16, color| Shadow {
+        dx: 0.0,
+        dy: dy * scale,
+        blur: blur.saturating_mul(zoom),
+        color,
+    };
     let tile = |inset: f32, radius: f32| {
         rounded(inset, inset, SIZE - inset * 2.0, SIZE - inset * 2.0, radius)
     };
@@ -58,12 +79,7 @@ pub fn icon() -> Result<(Vec<u8>, u32, u32), Error> {
         &mut pixmap,
         &rail,
         base,
-        &Shadow {
-            dx: 0.0,
-            dy: 2.0,
-            blur: 4,
-            color: rgba(0, 0, 0, 0.5),
-        },
+        &shadow(2.0, 4, rgba(0, 0, 0, 0.5)),
     );
     pixmap.fill_path(&rail, &solid(hex(0x2f2017)), FillRule::Winding, base, None);
     let grain = paint(pattern(&textures.leather_dark, 140.0, 1.0));
@@ -141,12 +157,7 @@ pub fn icon() -> Result<(Vec<u8>, u32, u32), Error> {
         &mut pixmap,
         &felt,
         base,
-        &Shadow {
-            dx: 0.0,
-            dy: 4.0,
-            blur: 8,
-            color: rgba(0, 0, 0, 0.6),
-        },
+        &shadow(4.0, 8, rgba(0, 0, 0, 0.6)),
     );
 
     // A pair of aces, fanned.

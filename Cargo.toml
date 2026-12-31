@@ -8,10 +8,15 @@ publish = false
 [dependencies]
 iced = { version = "0.14.0", features = ["canvas", "image", "tokio"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+iroh = "1.7.0"
+iroh-tickets = "1.0.0"
 num-traits = "0.2.19"
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 rand = "0.10.5"
+serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.27"
 tiny-skia = "0.11.4"
+tokio = { version = "1.55.1", features = ["rt", "sync", "time", "macros", "io-util"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "ansi", "env-filter"] }
 ttf-parser = "0.25.1"
@@ -49,3 +54,16 @@ harness = false
 [[bench]]
 name = "shoves"
 harness = false
+
+# The app bundles, built with cargo-packager by scripts/release.sh; the icon
+# is painted into target/icon by `cargo run --release --example icon` first.
+[package.metadata.packager]
+product-name = "Poker"
+identifier = "io.github.ljahier.poker"
+description = "Texas Hold'em against the computer or with friends"
+category = "CardGame"
+icons = ["target/icon/*.png"]
+binaries = [{ path = "poker", main = true }]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"

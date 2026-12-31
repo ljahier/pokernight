@@ -61,14 +61,15 @@ impl Persona {
         (hex(light), hex(dark))
     }
 
-    fn initial(self) -> &'static str {
+    // The letter on the persona's avatar, unless a name gives another.
+    pub fn initial(self) -> char {
         match self {
-            Self::Hero => "V",
-            Self::Ada => "A",
-            Self::Basile => "B",
-            Self::Chloe => "C",
-            Self::Dorian => "D",
-            Self::Elsa => "E",
+            Self::Hero => 'V',
+            Self::Ada => 'A',
+            Self::Basile => 'B',
+            Self::Chloe => 'C',
+            Self::Dorian => 'D',
+            Self::Elsa => 'E',
         }
     }
 }
@@ -83,7 +84,9 @@ pub enum Glow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AvatarArt {
+    // Gives the colours.
     pub persona: Persona,
+    pub initial: char,
     pub glow: Glow,
 }
 
@@ -191,7 +194,7 @@ pub fn avatar(
     );
     if let Some(letter) = text(
         &fonts.display,
-        key.persona.initial(),
+        &key.initial.to_string(),
         41.0,
         0.0,
         (center, center),

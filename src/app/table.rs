@@ -87,6 +87,8 @@ pub struct State {
     pub fold_armed: bool,
     // Time spent on the current decision, for the acting seat's ring.
     pub elapsed: Duration,
+    // A table with friends: the host deals, and the game does not pause.
+    pub online: bool,
 }
 
 // Places around the felt, clockwise from the bottom (the validated design).
@@ -211,7 +213,7 @@ pub fn view(
         .sprite_corner(&art.dock, (DOCK_X, DOCK_Y))
         .at(DOCK_X, DOCK_Y, dock);
     if state.paused {
-        layers = pause(layers);
+        layers = pause(layers, state.online);
     }
     layers.into_element()
 }
@@ -572,24 +574,36 @@ fn markers(
     layers
 }
 
+// What a seat's plate shows: the avatar, the name and the stack, the plate
+// lit for the player and the winners.
+pub struct Plate {
+    pub avatar: AvatarArt,
+    pub name: String,
+    pub stack: u32,
+    pub lit: bool,
+}
+
 // The avatar in its ring and the name plate under it, as on the setup
-// screen and at the table.
+// screen, in the lobby and at the table.
 pub fn seat_plate(
     layers: Layers,
     art: &Art,
-    avatar: AvatarArt,
+    plate: Plate,
     place: Place,
-    stack: u32,
-    lit: bool,
     opacity: f32,
 ) -> Layers {
+    let Plate {
+        avatar,
+        name,
+        stack,
+        lit,
+    } = plate;
     let (x, y) = spot(&PLACES, place);
     let mut layers = layers;
     if let Some(sprite) = art.avatar(avatar) {
         layers = layers.sprite(sprite, (x, y + 1.0), opacity);
     }
     let plate = if lit { &art.plate_lit } else { &art.plate };
-    let name = wording::persona(avatar.persona);
     let text_alpha = opacity;
     layers.sprite(plate, (x, y + 82.0), opacity).centered(
         (x, y + 82.0),
@@ -743,15 +757,19 @@ fn seat_view(
     };
     let avatar = AvatarArt {
         persona: seat.persona,
+        initial: seat.initial,
         glow,
     };
     layers = seat_plate(
         layers,
         art,
-        avatar,
+        Plate {
+            avatar,
+            name: seat.name.clone(),
+            stack: seat.stack,
+            lit: hero || seat.winner,
+        },
         seat.place,
-        seat.stack,
-        hero || seat.winner,
         opacity,
     );
     if seat.acting {
@@ -946,8 +964,8 @@ fn dock(state: &State) -> Element<'static, Message> {
                     Message::Rebuy,
                 ));
             }
-            actions
-                .push(
+            if !state.online {
+                actions = actions.push(
                     ui::action(
                         Tone::Gold,
                         Size::Large,
@@ -956,8 +974,9 @@ fn dock(state: &State) -> Element<'static, Message> {
                         Message::DealNow,
                     )
                     .width(170),
-                )
-                .into()
+                );
+            }
+            actions.into()
         }
         DockKind::Over {
             can_rebuy,
@@ -977,17 +996,13 @@ fn dock(state: &State) -> Element<'static, Message> {
                     .width(170),
                 );
             }
+            let (caption, message) = if state.online {
+                (wording::LEAVE, Message::Leave)
+            } else {
+                (wording::REPLAY, Message::Replay)
+            };
             actions
-                .push(
-                    ui::action(
-                        Tone::Gold,
-                        Size::Large,
-                        wording::REPLAY,
-                        None,
-                        Message::Replay,
-                    )
-                    .width(200),
-                )
+                .push(ui::action(Tone::Gold, Size::Large, caption, None, message).width(200))
                 .into()
         }
     };
@@ -1149,7 +1164,16 @@ fn fold_button(
         .into()
 }
 
-fn pause(layers: Layers) -> Layers {
+// The pause menu; at a table with friends, only a menu, as the game goes on.
+fn pause(
+    layers: Layers,
+    online: bool,
+) -> Layers {
+    let (title, detail) = if online {
+        (wording::MENU, wording::ONLINE_DETAIL)
+    } else {
+        (wording::PAUSED, wording::PAUSED_DETAIL)
+    };
     layers
         .at(
             0.0,
@@ -1164,8 +1188,8 @@ fn pause(layers: Layers) -> Layers {
             700.0,
             260.0,
             column![
-                ui::title(wording::PAUSED, 64.0),
-                ui::muted(wording::PAUSED_DETAIL),
+                ui::title(title, 64.0),
+                ui::muted(detail),
                 Space::new().height(12),
                 row![
                     ui::action(

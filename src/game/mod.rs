@@ -16,7 +16,9 @@ use crate::evaluator::{
 pub const SEAT_COUNT_MIN: usize = 2;
 pub const SEAT_COUNT_MAX: usize = 6;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct SeatId(usize);
 
 impl SeatId {
@@ -89,7 +91,7 @@ impl Street {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Action {
     Fold,
     Check,
@@ -98,7 +100,7 @@ pub enum Action {
     Raise { to: Chips },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SeatStatus {
     Active,
     Folded,
@@ -160,13 +162,13 @@ impl Seat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RaiseRange {
     pub min_to: Chips,
     pub max_to: Chips,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LegalActions {
     pub seat: SeatId,
     // What calling costs, capped at the stack; zero means the seat can check.

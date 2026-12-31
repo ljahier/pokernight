@@ -4,6 +4,8 @@ pub mod cards;
 pub mod chips;
 pub mod evaluator;
 pub mod game;
+pub mod net;
 pub mod paint;
 pub mod play;
+pub mod room;
 pub mod solver;

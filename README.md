@@ -1,31 +1,88 @@
 # poker
 
-A local Texas Hold'em No-Limit trainer: play alone against 1 to 5 bots in the
-browser, with aids to learn (hand strength, equity, pot odds, the bots' mixed
-strategies). The bots play an approximate equilibrium strategy computed in real
-time by counterfactual regret minimisation.
+A Texas Hold'em No-Limit desktop game for macOS and Linux: play against 1 to
+5 bots, or with 1 to 5 friends over the internet. The bots play an
+approximate equilibrium strategy computed in real time by counterfactual
+regret minimisation.
 
-## Language
+## Install
 
-The backend is in English, as everything in this repository. The page is in
-French by decision of the project owner: the API carries data and stable codes
-only (action kinds, amounts, hand categories, strategies, error codes), and
-`static/index.html` turns them into French text. This file is therefore the
-only one allowed to contain accented letters.
+```sh
+curl -fsSL https://github.com/ljahier/poker/releases/latest/download/install.sh | sh
+```
 
-## Run
+- macOS: installs `Poker.app` in `~/Applications`, for Apple Silicon and
+  Intel.
+- Linux: installs the AppImage as `~/.local/bin/poker`, with a menu entry.
+
+The app is not notarised by Apple, which takes a paid developer account.
+Gatekeeper only checks the files a browser, Messages or AirDrop downloaded:
+those carry the `com.apple.quarantine` attribute, which `curl` does not set,
+so the app installed by the script opens with a double click. The app is
+signed ad hoc, which Apple Silicon requires and which costs nothing.
+
+When the app comes from the disk image (`Poker-macos.dmg`) downloaded in a
+browser instead, macOS refuses to open it the first time: open System
+Settings, Privacy & Security, and choose Open Anyway beside the message about
+Poker. Or remove the attribute: `xattr -dr com.apple.quarantine
+/Applications/Poker.app`.
+
+## Play with friends
+
+One player hosts: in the app, choose Héberger une table, set the table and
+open it. The lobby shows the table's code: send it to the others, who choose
+Rejoindre une table and paste it. The host deals once everyone is seated,
+from 2 to 6 players. There are no bots at such a table.
+
+- The host's app keeps the table: it alone holds the deck and the hidden
+  cards, and sends each player what their seat may see. A player cannot read
+  another's cards from the traffic.
+- The connections go through [iroh](https://www.iroh.computer): QUIC between
+  the machines, through NATs, or through one of n0's free public relays when
+  no direct path is found. No server is needed and no port has to be opened.
+  The code names the host's key and relay, not its IP address.
+- A player who leaves keeps their seat: they check or fold at once on each
+  of their turns, and join again with the same code and name. A player out of
+  time checks if they can, or folds. When the host leaves, the table closes.
+
+## Build and run
 
 ```sh
 cargo run --release
 ```
 
-Then open http://127.0.0.1:3000. Set `PORT` to use another port and
-`RUST_LOG` to change the log level.
+`RUST_LOG` changes the log level. The table's keys: `1` folds, `2` checks or
+calls, `3` bets or raises, `N` or Enter deals the next hand, Escape opens the
+menu.
 
-The analysis (equity, pot odds) and the bots' reasoning are hidden by default
-so the player estimates first. Keyboard shortcuts: `1` folds, `2` checks or
-calls, `3` bets or raises, `a` shows the analysis, `c` asks the coach, `n`
-deals the next hand.
+## Language
+
+The code is in English, as everything in this repository. The interface is
+in French by decision of the project owner: `src/app/wording.rs` holds every
+French text and is the only source file allowed accented letters.
+
+## Release
+
+```sh
+cargo install cargo-packager --locked
+./scripts/release.sh
+```
+
+`scripts/release.sh` builds the files of the current platform into
+`target/dist`: on macOS, a universal `Poker.app` signed ad hoc, as
+`Poker-macos.tar.gz` and `Poker-macos.dmg`; on Linux, `Poker-linux-<arch>.AppImage`
+and the menu icon. It adds `install.sh` and the files' `SHA256SUMS`, which
+`install.sh` checks. The icon is painted by the code, as the rest of the art:
+`cargo run --release --example icon` writes it in the bundle sizes into
+`target/icon`.
+
+Pushing a `v*` tag to GitHub runs `.github/workflows/release.yml`, which
+builds on macOS and Linux (x86_64 and aarch64) and publishes the files on the
+tag's release. To try `install.sh` on a local build, point it at the files:
+
+```sh
+POKER_RELEASE_URL="file://$PWD/target/dist" sh scripts/install.sh
+```
 
 ## Layout
 
@@ -36,39 +93,17 @@ deals the next hand.
   rounds with the no-limit minimum raise rule, all-ins, side pots and showdown.
 - `src/solver`: ranges, the betting abstraction and the real-time Monte-Carlo
   CFR solver, plus equity against ranges.
-- `src/bot`: draws a bot's action from its mixed strategy, or picks the most
-  probable action to advise the human.
-- `src/session`: the game task. It owns the table, plays the bots with a short
-  delay, and publishes snapshots through a watch channel; requests reach it
-  through a bounded channel. Bots' cards stay hidden until they show down.
-- `src/http`: the axum routes and their DTOs. The page receives snapshots as
-  server-sent events (`GET /api/events`) and acts with `POST /api/action`.
-- `static/index.html`: the page, embedded in the binary.
-
-## API
-
-| Method | Path             | Body                                          |
-| ------ | ---------------- | --------------------------------------------- |
-| GET    | `/api/state`     |                                               |
-| GET    | `/api/events`    | server-sent events, one snapshot per change   |
-| POST   | `/api/game`      | `{"bot_count": 3, "stack": 1000, "big_blind": 10, "hand_limit": 50, "turn_seconds": 30}`, both optional |
-| POST   | `/api/action`    | `{"kind": "fold" \| "check" \| "call"}` or `{"kind": "raise", "amount": 60}` |
-| POST   | `/api/next-hand` | deals at once instead of waiting              |
-| POST   | `/api/pause`     | `{"paused": true}`                            |
-| POST   | `/api/rebuy`     | tops the human up to the starting stack       |
-| GET    | `/api/advice`    |                                               |
-
-The next hand is dealt automatically 3.5 s after a hand ends. Pausing stops
-the bots and the automatic deal; the human may still act on their turn. A game
-ends when the human is out of chips, holds every chip, or has played the
-`hand_limit` hands. Between hands, or once busted, the human can rebuy back to
-the starting stack as in a cash game; rebought chips are reported in
-`rebought` and deducted from the result. With `turn_seconds`, the human has
-that long for each decision, from 5 to 300 seconds; the clock stops while
-paused, and when it runs out the human checks if they can, or folds.
-
-Errors answer `{"code": "...", "message": "..."}`: the page shows a French
-message for each `code`, the `message` is for developers.
+- `src/bot`: draws a bot's action from its mixed strategy.
+- `src/play`: a game against the bots, the ledger of the hand both kinds of
+  games share, and the snapshot: what one seat may see of a table.
+- `src/room`: a table between people: seating, rebuys, and its clock for
+  decisions and the next deal.
+- `src/net`: hosting and joining a table over iroh, and the messages between
+  host and players.
+- `src/paint`: the materials, cards, chips, avatars and icon, painted with
+  tiny-skia.
+- `src/app`: the iced interface: setup screen, lobby and table.
+- `scripts`: the release build and the installer.
 
 ## Rules implemented
 
@@ -112,8 +147,7 @@ message for each `code`, the `message` is for developers.
   Off-tree sizes chosen by the human are mapped with pseudo-harmonic action
   translation.
 - **Playing.** The bot draws its action at random with the strategy's
-  probabilities for its hand. The coach shows the human the strategy for their
-  hand and its most probable action.
+  probabilities for its hand.
 
 ### Limits
 

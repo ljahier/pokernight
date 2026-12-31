@@ -4,7 +4,19 @@ use std::iter::Sum;
 // The table validates at construction that the sum of all stacks fits in a
 // u64. Every chip amount in play is bounded by that sum, so the saturating
 // operations below never actually saturate.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct Chips(u64);
 
 impl Chips {

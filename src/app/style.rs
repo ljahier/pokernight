@@ -6,6 +6,7 @@ use iced::widget::{
     button,
     container,
     slider,
+    text_input,
 };
 use iced::{
     Background,
@@ -205,6 +206,32 @@ pub fn well(_theme: &Theme) -> container::Style {
             radius: 10.0.into(),
         },
         ..container::Style::default()
+    }
+}
+
+// A text field recessed in the leather, its edge lit while typing.
+pub fn field(
+    _theme: &Theme,
+    status: text_input::Status,
+) -> text_input::Style {
+    let edge = match status {
+        text_input::Status::Focused {
+            ..
+        } => alpha(BRASS, 0.8),
+        text_input::Status::Hovered => alpha(BRASS, 0.4),
+        text_input::Status::Active | text_input::Status::Disabled => alpha(Color::BLACK, 0.6),
+    };
+    text_input::Style {
+        background: Background::Color(alpha(Color::BLACK, 0.45)),
+        border: Border {
+            color: edge,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        icon: IVORY_SOFT,
+        placeholder: alpha(IVORY, 0.4),
+        value: IVORY,
+        selection: alpha(BRASS, 0.45),
     }
 }
 

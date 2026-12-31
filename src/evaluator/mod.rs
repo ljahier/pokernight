@@ -29,7 +29,9 @@ pub enum Error {
     InvalidCardCount { card_count: usize },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum HandCategory {
     HighCard,
     Pair,
@@ -64,7 +66,9 @@ impl fmt::Display for HandCategory {
 
 // Ordering compares the category first, then the tiebreakers from the most to
 // the least significant, which is exactly how poker hands are ranked.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct HandRank {
     category: HandCategory,
     tiebreakers: Vec<Rank>,

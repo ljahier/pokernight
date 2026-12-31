@@ -1,7 +1,9 @@
-// The desktop app: a setup screen and the table, drawn on a 1440 x 960 stage
-// scaled to the window. The table plays a real game against the bots; each
-// bot decides away from the interface so the window never freezes.
+// The desktop app: a setup screen, a lobby and the table, drawn on a
+// 1440 x 960 stage scaled to the window. The table plays a real game against
+// the bots, each deciding away from the interface so the window never
+// freezes, or a game with friends, hosted here or joined with a code.
 
+mod lobby;
 mod motion;
 mod scene;
 mod setup;
@@ -22,7 +24,9 @@ use iced::{
     Size,
     Subscription,
     Task,
+    clipboard,
     keyboard,
+    task,
     time,
     window,
 };
@@ -39,6 +43,13 @@ use crate::game::{
     Action,
     Blinds,
 };
+use crate::net::{
+    self,
+    Link,
+    Lobby,
+    ToHost,
+    ToPlayer,
+};
 use crate::paint::{
     self,
     Art,
@@ -52,8 +63,10 @@ use crate::play::{
     self,
     Game,
     Phase,
+    Snapshot,
     Thought,
 };
+use crate::room;
 
 pub const STAGE_WIDTH: f32 = 1440.0;
 pub const STAGE_HEIGHT: f32 = 960.0;
@@ -109,7 +122,42 @@ fn icon() -> Option<window::Icon> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Setup,
+    // Waiting with friends for the host to deal.
+    Lobby,
     Table,
+}
+
+// Who the game is played with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Solo,
+    Host,
+    Join,
+}
+
+// What the setup screen holds besides the settings.
+#[derive(Debug, Clone)]
+pub struct Form {
+    pub mode: Mode,
+    pub name: String,
+    // The code of the table to join, as pasted.
+    pub code: String,
+    // What happened to the last attempt to open or join a table.
+    pub notice: Option<String>,
+}
+
+// A table with friends, hosted here or joined.
+struct Online {
+    link: Option<Link>,
+    // The code to share, when hosting.
+    code: Option<String>,
+    lobby: Option<Lobby>,
+    snapshot: Option<Snapshot>,
+    // Numbers the connections, so a late event of one already left is
+    // ignored.
+    generation: u64,
+    // Dropping it closes the connection, and the table when hosting.
+    _connection: task::Handle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +205,16 @@ pub enum Message {
     DealNow,
     Rebuy,
     Replay,
+    Mode(Mode),
+    Name(String),
+    Code(String),
+    // Opens or joins a table, as the mode says.
+    Open,
+    // An event of the connection with that generation.
+    Net(u64, net::Event),
+    // The host deals the first hand.
+    Launch,
+    CopyCode,
 }
 
 pub struct App {
@@ -168,7 +226,11 @@ pub struct App {
     applied_scale: Cell<f32>,
     screen: Screen,
     settings: Settings,
+    form: Form,
     game: Option<Game>,
+    online: Option<Online>,
+    // The generation of the last connection opened.
+    connections: u64,
     // The number of the last bot request; answers to older ones are dropped.
     request: u64,
     thinking: bool,
@@ -199,7 +261,15 @@ impl App {
             applied_scale: Cell::new(SCALE),
             screen: Screen::Setup,
             settings: Settings::default(),
+            form: Form {
+                mode: Mode::Solo,
+                name: String::new(),
+                code: String::new(),
+                notice: None,
+            },
             game: None,
+            online: None,
+            connections: 0,
             request: 0,
             thinking: false,
             thought: None,
@@ -244,14 +314,43 @@ impl App {
             .map(Message::Resized)
     }
 
-    fn phase(&self) -> Option<Phase> { self.game.as_ref().map(Game::phase) }
+    // What the player sees of the table: the game against the bots, or the
+    // host's last snapshot.
+    fn snapshot(&self) -> Option<Snapshot> {
+        match &self.online {
+            Some(online) => online.snapshot.clone(),
+            None => self.game.as_ref().map(Game::snapshot),
+        }
+    }
+
+    fn phase(&self) -> Option<Phase> {
+        match &self.online {
+            Some(online) => online
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.phase.clone()),
+            None => self.game.as_ref().map(Game::phase),
+        }
+    }
+
+    // The settings of the table being played: the host's with friends.
+    fn table_settings(&self) -> Settings {
+        self.online
+            .as_ref()
+            .and_then(|online| {
+                let lobby = online.lobby.as_ref()?;
+                Some(Settings::of_rules(lobby.rules, lobby.players.len()))
+            })
+            .unwrap_or(self.settings)
+    }
 
     fn subscription(&self) -> Subscription<Message> {
+        // With friends, the menu does not stop the game.
         let clock_runs = self.screen == Screen::Table
-            && !self.paused
+            && (!self.paused || self.online.is_some())
             && match self.phase() {
-                Some(Phase::HeroToAct(_)) => self.settings.turn_seconds.is_some(),
-                Some(Phase::BotToAct(_) | Phase::HandOver) => true,
+                Some(Phase::HeroToAct(_)) => self.table_settings().turn_seconds.is_some(),
+                Some(Phase::OpponentToAct(_) | Phase::HandOver) => true,
                 Some(Phase::Over(_)) | None => false,
             };
         let always = Subscription::batch([
@@ -311,6 +410,7 @@ impl App {
                 | Message::Rebuy
                 | Message::Start
                 | Message::Replay
+                | Message::Net(..)
         );
         let before = changes_table.then(|| self.table_view()).flatten();
         match message {
@@ -318,14 +418,9 @@ impl App {
             Message::Tick(now) => self.tick(now),
             Message::Frame(now) => self.now = now,
             Message::Choose(choice) => self.choose(choice),
-            Message::Start | Message::Replay => self.start(),
-            Message::Leave => {
-                self.motion = Motion::default();
-                self.screen = Screen::Setup;
-                self.game = None;
-                self.paused = false;
-                self.forget_request();
-            }
+            Message::Start | Message::Replay if self.online.is_none() => self.start(),
+            Message::Start | Message::Replay => {}
+            Message::Leave => self.leave(),
             Message::Escape if self.screen == Screen::Table => {
                 self.paused = !self.paused;
                 self.last_tick = None;
@@ -344,8 +439,13 @@ impl App {
                     self.thought = Some(thought);
                 }
             }
-            Message::DealNow if !self.motion.is_running(Instant::now()) => self.next_hand(),
+            Message::DealNow
+                if self.online.is_none() && !self.motion.is_running(Instant::now()) =>
+            {
+                self.next_hand();
+            }
             Message::DealNow => {}
+            Message::Rebuy if self.online.is_some() => self.send(ToHost::Rebuy),
             Message::Rebuy => {
                 if let Some(game) = self.game.as_mut()
                     && let Err(error) = game.rebuy()
@@ -354,6 +454,20 @@ impl App {
                 }
                 if matches!(self.phase(), Some(Phase::Over(_))) {
                     self.next_hand();
+                }
+            }
+            Message::Mode(mode) => {
+                self.form.mode = mode;
+                self.form.notice = None;
+            }
+            Message::Name(name) => self.form.name = name,
+            Message::Code(code) => self.form.code = code,
+            Message::Open => tasks.push(self.open()),
+            Message::Net(generation, event) => self.hear(generation, event),
+            Message::Launch => self.send(ToHost::Start),
+            Message::CopyCode => {
+                if let Some(code) = self.online.as_ref().and_then(|online| online.code.clone()) {
+                    tasks.push(clipboard::write(code));
                 }
             }
         }
@@ -365,7 +479,131 @@ impl App {
         Task::batch(tasks)
     }
 
-    fn table_view(&self) -> Option<TableView> { self.game.as_ref().map(scene::table_view) }
+    fn table_view(&self) -> Option<TableView> { self.snapshot().as_ref().map(scene::table_view) }
+
+    // Back to the setup screen; at a table with friends, the connection
+    // closes, and with it the table when hosting.
+    fn leave(&mut self) {
+        self.motion = Motion::default();
+        self.screen = Screen::Setup;
+        self.game = None;
+        self.online = None;
+        self.paused = false;
+        self.forget_request();
+    }
+
+    fn send(
+        &self,
+        message: ToHost,
+    ) {
+        if let Some(link) = self.online.as_ref().and_then(|online| online.link.as_ref()) {
+            link.send(message);
+        }
+    }
+
+    // Opens a table, or joins the one whose code was pasted.
+    fn open(&mut self) -> Task<Message> {
+        if self.online.is_some() {
+            return Task::none();
+        }
+        let Some(name) = room::player_name(&self.form.name) else {
+            self.form.notice = Some(wording::INVALID_NAME.to_owned());
+            return Task::none();
+        };
+        let code = self.form.code.trim().to_owned();
+        let generation = self.connections.wrapping_add(1);
+        let message = move |event| Message::Net(generation, event);
+        let (connection, notice) = match self.form.mode {
+            Mode::Solo => return Task::none(),
+            Mode::Host => (
+                Task::run(net::host(self.settings.rules(), name), message),
+                wording::OPENING,
+            ),
+            Mode::Join if code.is_empty() => {
+                self.form.notice = Some(wording::MISSING_CODE.to_owned());
+                return Task::none();
+            }
+            Mode::Join => (
+                Task::run(net::join(code, name), message),
+                wording::CONNECTING,
+            ),
+        };
+        let (connection, handle) = connection.abortable();
+        self.connections = generation;
+        self.game = None;
+        self.online = Some(Online {
+            link: None,
+            code: None,
+            lobby: None,
+            snapshot: None,
+            generation,
+            _connection: handle.abort_on_drop(),
+        });
+        self.form.notice = Some(notice.to_owned());
+        connection
+    }
+
+    // What the table with friends says.
+    fn hear(
+        &mut self,
+        generation: u64,
+        event: net::Event,
+    ) {
+        let Some(online) = self
+            .online
+            .as_mut()
+            .filter(|online| online.generation == generation)
+        else {
+            return;
+        };
+        match event {
+            net::Event::Ready {
+                code,
+                link,
+            } => {
+                online.link = Some(link);
+                online.code = code;
+            }
+            net::Event::Message(ToPlayer::Lobby(lobby)) => {
+                online.lobby = Some(lobby);
+                self.form.notice = None;
+                self.screen = Screen::Lobby;
+            }
+            net::Event::Message(ToPlayer::Table(snapshot)) => {
+                let decision = |snapshot: &Snapshot| {
+                    (
+                        snapshot.hand_number,
+                        snapshot.to_act,
+                        snapshot.board.len(),
+                        snapshot.last_action,
+                        snapshot.hand_over(),
+                    )
+                };
+                let new_decision = online
+                    .snapshot
+                    .as_ref()
+                    .is_none_or(|last| decision(last) != decision(&snapshot));
+                let elapsed = snapshot.elapsed;
+                online.snapshot = Some(*snapshot);
+                if self.screen != Screen::Table {
+                    self.screen = Screen::Table;
+                    self.paused = false;
+                }
+                if new_decision {
+                    self.decision_starts();
+                }
+                self.elapsed = elapsed;
+            }
+            net::Event::Message(ToPlayer::Refused(refusal)) => {
+                self.leave();
+                self.form.notice = Some(wording::refusal(refusal).to_owned());
+            }
+            net::Event::Closed(closing) => {
+                self.leave();
+                self.form.notice = Some(wording::closing(closing).to_owned());
+            }
+        }
+    }
 
     // Starts the motion from what the table showed `before` to what it shows
     // now, if anything changed.
@@ -415,6 +653,7 @@ impl App {
             .and_then(|config| Game::start(config, rand::rng().random()));
         match game {
             Ok(game) => {
+                self.online = None;
                 self.game = Some(game);
                 self.screen = Screen::Table;
                 self.paused = false;
@@ -437,12 +676,12 @@ impl App {
         self.elapsed = Duration::ZERO;
         self.fold_armed = false;
         self.last_tick = None;
-        if let Some(Phase::HeroToAct(legal)) = self.phase()
+        if let Some(snapshot) = self.snapshot()
+            && let Phase::HeroToAct(legal) = snapshot.phase
             && let Some(range) = legal.raise
         {
-            let table = self.game.as_ref().map(Game::table);
-            let pot = table.map_or(Chips::ZERO, |table| table.pot());
-            let current_bet = table.map_or(Chips::ZERO, |table| table.current_bet());
+            let pot = snapshot.pot;
+            let current_bet = snapshot.current_bet;
             // Start from a raise to three times the bet, or half the pot.
             let start = if current_bet.is_zero() {
                 Chips::new(pot.amount() / 2)
@@ -486,6 +725,12 @@ impl App {
         &mut self,
         action: Action,
     ) {
+        // With friends, the host plays the action and sends the table back.
+        if self.online.is_some() {
+            self.fold_armed = false;
+            self.send(ToHost::Act(action));
+            return;
+        }
         // The reading of the player's spot, if it is ready in time.
         let reading = self.thought.take();
         self.forget_request();
@@ -523,6 +768,11 @@ impl App {
             .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
         self.last_tick = Some(now);
         self.now = now;
+        // With friends, the host keeps the time; it runs here for the display.
+        if self.online.is_some() {
+            self.elapsed = self.elapsed.saturating_add(step);
+            return;
+        }
         // The clock of a decision or result starts once the table is still.
         if self.motion.is_running(now) {
             return;
@@ -539,7 +789,7 @@ impl App {
                     Action::Fold
                 });
             }
-            Some(Phase::BotToAct(_)) if self.elapsed >= THINKING_MIN => {
+            Some(Phase::OpponentToAct(_)) if self.elapsed >= THINKING_MIN => {
                 if let Some(thought) = self.thought.take() {
                     if let Some(game) = self.game.as_mut()
                         && let Err(error) = game.play(thought)
@@ -555,7 +805,7 @@ impl App {
     }
 
     fn turn_left(&self) -> Option<Duration> {
-        let limit = Duration::from_secs(u64::from(self.settings.turn_seconds?));
+        let limit = Duration::from_secs(u64::from(self.table_settings().turn_seconds?));
         Some(limit.saturating_sub(self.elapsed))
     }
 
@@ -576,41 +826,70 @@ impl App {
             return;
         };
         let looks = [CardLook::Plain, CardLook::Best, CardLook::Dimmed];
+        let snapshot = match &self.online {
+            Some(online) => online.snapshot.clone(),
+            None => self.game.as_ref().map(Game::snapshot),
+        };
         // Each hand is keyed on its own, as a card's tilt depends on its
         // place in the hand.
-        let cards: Vec<_> = self
-            .game
+        let cards: Vec<_> = snapshot
             .as_ref()
-            .map(|game| {
-                let table = game.table();
-                let hands = table
-                    .seats()
+            .map(|snapshot| {
+                let hands = snapshot
+                    .seats
                     .iter()
                     .enumerate()
                     .filter_map(|(index, seat)| {
-                        let size = if index == play::HERO.index() {
+                        let size = if index == snapshot.viewer.index() {
                             CardSize::Hero
                         } else {
                             CardSize::Hand
                         };
-                        seat.hole_cards()
+                        seat.hole_cards
                             .map(|cards| paint::card_keys(&cards, size, &looks))
                     });
                 hands
                     .flatten()
-                    .chain(paint::card_keys(table.board(), CardSize::Board, &looks))
+                    .chain(paint::card_keys(&snapshot.board, CardSize::Board, &looks))
                     .collect()
             })
             .unwrap_or_default();
         let chips = table::chip_keys();
-        let avatars = std::iter::once(Persona::Hero)
+        // The bots, and the players of a table with friends.
+        let bots = std::iter::once(Persona::Hero)
             .chain(Persona::BOTS)
-            .flat_map(|persona| {
-                [Glow::None, Glow::Hero, Glow::Winner].map(|glow| AvatarArt {
-                    persona,
-                    glow,
-                })
-            });
+            .map(|persona| (persona, persona.initial()));
+        let friends: Vec<(Persona, char)> = match &self.online {
+            Some(online) => {
+                let lobby = online
+                    .lobby
+                    .as_ref()
+                    .map(scene::lobby_looks)
+                    .unwrap_or_default();
+                let seated = online
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| {
+                        (0..snapshot.seats.len())
+                            .map(|seat| scene::seat_look(snapshot, crate::game::SeatId::new(seat)))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                lobby
+                    .into_iter()
+                    .chain(seated)
+                    .map(|look| (look.persona, look.initial))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let avatars = bots.chain(friends).flat_map(|(persona, initial)| {
+            [Glow::None, Glow::Hero, Glow::Winner].map(|glow| AvatarArt {
+                persona,
+                initial,
+                glow,
+            })
+        });
         if let Err(error) = art.prepare(cards, chips, avatars) {
             tracing::warn!(message = "Painting failed.", %error);
         }
@@ -620,21 +899,26 @@ impl App {
         let Some(art) = self.art.as_ref() else {
             return iced::widget::text(wording::ART_FAILED).into();
         };
-        let content = match (self.screen, self.game.as_ref()) {
-            (Screen::Table, Some(game)) => {
-                let view = scene::table_view(game);
+        let lobby = self
+            .online
+            .as_ref()
+            .and_then(|online| online.lobby.as_ref());
+        let content = match (self.screen, self.snapshot(), lobby) {
+            (Screen::Table, Some(snapshot), _) => {
+                let settings = self.table_settings();
+                let view = scene::table_view(&snapshot);
                 let hero_turn = matches!(view.dock.kind, DockKind::Turn { .. });
                 table::view(
                     art,
                     &table::State {
-                        settings: self.settings,
-                        hand_number: game.hand_number(),
+                        settings,
+                        hand_number: snapshot.hand_number,
                         table: view,
                         raise_to: self.raise_to,
                         paused: self.paused,
                         turn_share: self
                             .turn_left()
-                            .zip(self.settings.turn_seconds)
+                            .zip(settings.turn_seconds)
                             .filter(|_| hero_turn)
                             .map(|(left, total)| {
                                 left.as_secs_f32()
@@ -644,12 +928,20 @@ impl App {
                         turn_low: hero_turn && self.turn_left().is_some_and(|left| left < TURN_LOW),
                         fold_armed: self.fold_armed,
                         elapsed: self.elapsed,
+                        online: self.online.is_some(),
                     },
                     &self.motion,
                     self.now,
                 )
             }
-            _ => setup::view(art, self.settings),
+            (Screen::Lobby, _, Some(lobby)) => lobby::view(
+                art,
+                lobby,
+                self.online
+                    .as_ref()
+                    .and_then(|online| online.code.as_deref()),
+            ),
+            _ => setup::view(art, self.settings, &self.form),
         };
         stage::room(art, content)
     }

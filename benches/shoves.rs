@@ -126,7 +126,7 @@ fn play(
                     let reading = decide(game.request().ok_or("the player acts")?, BUDGET);
                     game.act(action, Some(reading))?;
                 }
-                Phase::BotToAct(seat) => {
+                Phase::OpponentToAct(seat) => {
                     let street = street_of(&game);
                     let thought = decide(game.request().ok_or("a bot acts")?, BUDGET);
                     game.play(thought)?;

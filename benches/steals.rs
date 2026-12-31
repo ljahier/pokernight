@@ -100,7 +100,7 @@ fn measure(
                     steals.bets = steals.bets.saturating_add(u32::from(standing));
                     game.act(action, Some(reading))?;
                 }
-                Phase::BotToAct(seat) => {
+                Phase::OpponentToAct(seat) => {
                     let thought = decide(game.request().ok_or("a bot acts")?, BUDGET);
                     game.play(thought)?;
                     if game
