@@ -8,7 +8,7 @@ regret minimisation.
 ## Install
 
 ```sh
-curl -fsSL https://github.com/ljahier/poker/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/ljahier/pokernight/releases/latest/download/install.sh | sh
 ```
 
 - macOS: installs `Poker.app` in `~/Applications`, for Apple Silicon and

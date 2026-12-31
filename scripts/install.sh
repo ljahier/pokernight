@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs Poker for the current user from the latest release:
 #
-#     curl -fsSL https://github.com/ljahier/poker/releases/latest/download/install.sh | sh
+#     curl -fsSL https://github.com/ljahier/pokernight/releases/latest/download/install.sh | sh
 #
 # macOS: Poker.app goes to ~/Applications. Files fetched with curl are not
 # quarantined, so Gatekeeper lets the unsigned app open with a double click.
@@ -12,7 +12,7 @@
 
 set -eu
 
-base="${POKER_RELEASE_URL:-https://github.com/ljahier/poker/releases/latest/download}"
+base="${POKER_RELEASE_URL:-https://github.com/ljahier/pokernight/releases/latest/download}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT INT TERM
 
